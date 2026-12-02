@@ -662,7 +662,22 @@ class PdfView(QAbstractScrollArea):
                           owner_pw=self._pw, permissions=self.doc.permissions)
             else:
                 kw["encryption"] = pymupdf.PDF_ENCRYPT_KEEP     # keeps owner-only protection
-            self.doc.save(tmp, **kw)
+            # garbage=0 keeps the file layout untouched, but MuPDF must then parse EVERY object,
+            # so one damaged / unused object (which viewers like Firefox never touch) makes the
+            # save fail with "invalid key in dict". Retry with garbage=1, which skips unused objects.
+            err = None
+            for level in (0, 1, 2):
+                kw["garbage"] = level
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    self.doc.save(tmp, **kw)
+                    err = None
+                    break
+                except Exception as e:
+                    err = err or e
+            if err is not None:
+                raise err
             chk = pymupdf.open(tmp)
             try:
                 if self._pw and not chk.needs_pass:
