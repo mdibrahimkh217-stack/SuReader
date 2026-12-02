@@ -113,7 +113,7 @@ def run_exec(obj, *a):
 
 
 APP_NAME = "SuReader"
-APP_VERSION = "2.1"
+APP_VERSION = "2.1.1"
 APP_URL = "https://github.com/mdibrahimkh217-stack/SuReader"
 BASE = 96.0 / 72.0          # 100% zoom == 96 dpi, like SumatraPDF
 MIN_Z, MAX_Z = 0.05 * BASE, 64 * BASE
