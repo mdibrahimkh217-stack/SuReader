@@ -38,6 +38,13 @@ jobs:
           name: packages
           path: dist/*
 
+      # The notes of the release = the newest section of CHANGELOG.md (what is new / fixed)
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk '/^## /{n++} n==1' CHANGELOG.md > release_notes.md
+          echo "" >> release_notes.md
+          echo "Full history: CHANGELOG.md. Install: see the README." >> release_notes.md
+
       - name: Move the "latest" tag to this commit
         if: github.ref_type != 'tag'
         run: |
@@ -50,4 +57,5 @@ jobs:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
           name: SuReader
           make_latest: true
+          body_path: release_notes.md
           files: dist/*
