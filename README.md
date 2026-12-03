@@ -7,6 +7,7 @@ Python + Qt (PyQt5/PyQt6) + PyMuPDF.
 - **Right mouse button held + wheel → zoom at the pointer** (stays exactly under the cursor)
 - **Start page (Home):** an empty tab shows thumbnails of the 10 most recently opened documents (click to open, right-click to remove or pin, "Hide ..." to turn it off). **Pin** a book (pin icon on its thumbnail) to keep it there - pinned books are not counted in the 10. Settings > Home overview switches to "Frequently read" (most opened first)
 - A **Menu ▾** button (File, View, Edit, Settings) at the left end of the ribbon and a **Tabs ▾** drop-down listing every open tab at the right end; tabs: Ctrl+O / Ctrl+W / Ctrl+Tab; **File → Open Recent** (last 10 documents)
+- **Invert color** (Settings): optional night reading with inverted page colours - the interface keeps its own colours
 - **Smooth scrolling** with the mouse wheel and the keyboard (arrows, Page Up / Down, Space, Home / End); Settings > Smooth scrolling switches it off
 - Single page, **facing (two pages)** and **book** views (Ctrl+6 / 7 / 8)
 - **Annotations:** highlight, underline, strikeout, pen, notes, text boxes; each tool has its own colour (Edit menu or right-click menu); delete from the right-click menu. Save asks "save to this same file?" (Yes = replace, No = choose another file); saves are written to a temporary file and verified before the original is replaced; closing with unsaved annotations asks again
@@ -30,6 +31,13 @@ Python + Qt (PyQt5/PyQt6) + PyMuPDF.
 
 - **Settings > Opening PDFs:** tab mode (default) or window mode (each PDF in its own window, no tab bar).
 - One compact ribbon: Menu, Refresh, Save, Home, tools, Undo, page box, zoom box, Tabs. Highlight / underline / strikeout / pen colours are set in Edit (or from the right-click menu).
+
+## What's new / updating
+Every change (new features, bug fixes) is listed in [CHANGELOG.md](CHANGELOG.md) and in the notes of each release on the
+[Releases page](https://github.com/mdibrahimkh217-stack/SuReader/releases). Your installed version is shown in
+**Menu > Settings > About**. To update, download the newest package from the Releases page and install it
+the same way as before (see **Install** below) - it replaces the old version and keeps your settings and bookmarks.
+To be told about new versions, click **Watch > Custom > Releases** at the top of this page.
 
 ## Run from source
 ```bash
@@ -66,15 +74,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Build locally with `packaging/build_deb.
 - Saves go to a temporary file, are verified (page count, password protection) and only then replace the original.
 - PDFs whose cross-reference chain is damaged (opens with 0 pages in some readers, e.g. an incremental update whose `/Prev` points at itself) are repaired in memory when opened; Save writes a clean file.
 
-## Not implemented yet
-Match-case search, clickable plain-text URLs, continuous/non-continuous toggle, Bengali (complex-script) text in FreeText annotations of other PDF editors.
-
+## More details
 - **Text boxes:** a click with the Text box tool places the start point and you type right on the page; the box is exactly as big as its text (a long line makes a long box, each Enter one more line). Hovering or a single click never touches an existing box (hand and select tools work through it); a **double click** makes it editable and shows a thin frame with a **hanger** above it (drag to move) and **corner handles** (drag to make box and letters bigger or smaller together, never stretched). The bar above has the text colour and a trash can; click elsewhere or press Esc to keep the text. In Select mode the text of a box can be selected, copied and highlighted / underlined / struck out, and those marks move and scale with the box. They are plain, transparent, standard PDF text boxes with one colour and one size, so every PDF reader shows them. Bengali and other scripts are stored as a picture.
 - **CMYK colours:** Settings > Colors holds 7 colours for each of highlight, underline, strikeout and pen. Everything is CMYK, so annotations print with exactly the chosen inks.
 - **Session:** Settings > Session: start new, restore the previous session, or ask every time. Middle click closes a tab. Thumbnails grow and shrink with their panel.
 
 - **Opening files:** SuReader runs once: a PDF opened from the file manager is added as a tab to the running window (a file that is already open just shows its tab). Every file opens at the page where you closed it. Books that are not there (e.g. an unmounted drive) stay on the start page with a grey title and show a "File not found" message when clicked.
 - **Mouse:** the right button drags the page with any tool selected; a plain right click opens the menu. The Find bar is a third ribbon under the tools.
+
+## Not implemented yet
+Match-case search, clickable plain-text URLs, continuous/non-continuous toggle, Bengali (complex-script) text in FreeText annotations of other PDF editors.
 
 ## License
 SuReader is released under the **AGPL-3.0** (see `LICENSE`), as required by its dependencies PyMuPDF (AGPL-3.0) and PyQt (GPL-3.0).
