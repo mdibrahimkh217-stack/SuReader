@@ -59,7 +59,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Build locally with `packaging/build_deb.
 |---|---|
 | Tools | H hand · T select text · L highlight · U underline · K strikeout · P pen · N note · X text box |
 | View | Ctrl+1 actual size · Ctrl+2 fit page · Ctrl+3 fit width · Ctrl+= / Ctrl+- zoom · F11 fullscreen |
-| File | Ctrl+O open · Ctrl+S save · Ctrl+Shift+S save as · Ctrl+R reload · Ctrl+G go to page |
+| File | Ctrl+O open · Ctrl+S save · Ctrl+Shift+S save as · Ctrl+R refresh · Ctrl+G go to page |
 | Other | Ctrl+D add bookmark · Ctrl+F find · Ctrl+C copy · Esc clear selection |
 
 ## Robustness

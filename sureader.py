@@ -29,7 +29,7 @@ Run:           python3 sureader.py [a.pdf b.pdf ...]
 * Settings > Colors: 7 CMYK colours for each of highlight / underline / strikeout / pen
 * Settings > Session: start new / restore the previous session / ask every time
 * View            Ctrl+1 actual size  Ctrl+2 fit page  Ctrl+3 fit width  Ctrl+= / Ctrl+-
-                  Ctrl+G go to page   Ctrl+R reload    F11 fullscreen
+                  Ctrl+G go to page   Ctrl+R refresh    F11 fullscreen
 """
 import sys
 import os
@@ -140,7 +140,7 @@ if _FH is None:
     _FH = QTextBlockFormat.LineHeightTypes.FixedHeight
 _FHV = getattr(_FH, "value", _FH)
 # How the smooth scrolling feels (lines are in tenths: 40 = 4.0 lines; times in ms)
-SMOOTH_DEFAULTS = {"sm_wheel_lines": 40, "sm_wheel_ms": 400,
+SMOOTH_DEFAULTS = {"sm_wheel_lines": 34, "sm_wheel_ms": 400,
                    "sm_arrow_lines": 25, "sm_arrow_ms": 170, "sm_arrow_run": 100,
                    "sm_page_ms": 445, "sm_page_pct": 90, "sm_jump_screens": 4}
 MARKUP_TYPES = {"highlight": "Highlight", "underline": "Underline", "strike": "StrikeOut"}
@@ -473,6 +473,7 @@ class PdfView(QAbstractScrollArea):
         self.wheel_down_in = False  # fixed: wheel up = zoom in, wheel down = zoom out (+/-)
         self.hl_mode = "auto"      # highlight tool: "rect" | "text" | "auto"
         self.dark = False
+        self.invert = False       # pages drawn with inverted colours (night reading)
         self._pw = None
         self.repaired = False     # opened from an in-memory repaired copy of a damaged file
         self.links_cache = {}
@@ -621,6 +622,11 @@ class PdfView(QAbstractScrollArea):
         self.dark = dark
         if self.home is not None:
             self.home.set_dark(dark)
+        self.viewport().update()
+
+    def set_invert(self, on):
+        """Invert the colours of the pages (the interface keeps its own colours)."""
+        self.invert = bool(on)
         self.viewport().update()
 
     def _sync_scrollbars(self):
@@ -2501,6 +2507,14 @@ class PdfView(QAbstractScrollArea):
                       QImage.Format.Format_RGB888).copy()
 
     def _paint_page(self, p, i, x, y, w, h):
+        self._paint_page_raw(p, i, x, y, w, h)
+        if self.invert:
+            p.save()
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Difference)
+            p.fillRect(QRectF(x, y, w, h), QColor(255, 255, 255))
+            p.restore()
+
+    def _paint_page_raw(self, p, i, x, y, w, h):
         dpr = self.devicePixelRatioF()
         z = self.zoom
         p.fillRect(QRectF(x, y, w, h), QColor("white"))
@@ -2635,6 +2649,11 @@ class PdfView(QAbstractScrollArea):
         if (self.smooth_scroll and self.doc is not None and ev.pixelDelta().isNull()
                 and delta and not ev.angleDelta().x()):
             self._smooth_wheel(delta)                  # (a touchpad already scrolls smoothly by itself)
+            ev.accept()
+            return
+        if (self.doc is not None and ev.pixelDelta().isNull() and delta and not ev.angleDelta().x()):
+            sb = self.verticalScrollBar()          # plain wheel: Qt's own distance (48 px x lines), 15% shorter
+            sb.setValue(sb.value() - int(round(delta / 120.0 * 48 * QApplication.wheelScrollLines() * 0.85)))
             ev.accept()
             return
         super().wheelEvent(ev)
@@ -3481,7 +3500,7 @@ class RecentStore:
         self._save()
 
     SETTING_DEFAULTS = {"dark": False, "smooth_scroll": True,
-                        "mark_thumbs": True, "hl_mode": "auto", "open_mode": "tabs",
+                        "mark_thumbs": True, "invert": False, "hl_mode": "auto", "open_mode": "tabs",
                         "color_highlight": 0, "color_underline": 0,
                         "color_strike": 0, "color_pen": 0, "palette": None,
                         "tb_text": [0, 0, 0, 100], "tb_fs": 14.0, "session_mode": "new",
@@ -4060,7 +4079,7 @@ class MainWindow(QMainWindow):
         self.a_open = self._act("Open…", ["Ctrl+O"], lambda: self.open_dialog())
         self.a_save = self._act("Save", ["Ctrl+S"], lambda: self.save())
         self.a_saveas = self._act("Save as…", ["Ctrl+Shift+S"], lambda: self.save_as())
-        self.a_reload = self._act("Reload", ["Ctrl+R", "F5"], lambda: self.reload())
+        self.a_reload = self._act("Refresh", ["Ctrl+R", "F5"], lambda: self.reload())
         self.a_closetab = self._act("Close tab", ["Ctrl+W"], lambda: self._close_current())
         self.a_next = self._act("Next tab", ["Ctrl+Tab", "Ctrl+PgDown"], lambda: self._step_tab(1))
         self.a_prev = self._act("Previous tab", ["Ctrl+Shift+Tab", "Ctrl+PgUp"], lambda: self._step_tab(-1))
@@ -4086,6 +4105,9 @@ class MainWindow(QMainWindow):
         self.a_refresh.setToolTip("Reload the file from disk (Ctrl+R)")
         self.a_home = self._act("Home", None, lambda: self.go_home())
         self.a_home.setToolTip("Start page (Home overview)")
+        self.a_find_btn = QAction("Find", self)             # the ribbon button (Ctrl+F stays on the menu action)
+        self.a_find_btn.setToolTip("Find text (Ctrl+F)")
+        self.a_find_btn.triggered.connect(lambda checked=False: self.show_find())
         self.a_prevpage = self._act("\u2190", None, lambda: self.view().goto_row_offset(-1))
         self.a_prevpage.setToolTip("Previous page")
         self.a_nextpage = self._act("\u2192", None, lambda: self.view().goto_row_offset(1))
@@ -4120,6 +4142,8 @@ class MainWindow(QMainWindow):
         R = self.recent
         self.a_dark = self._act("Dark mode", None, lambda checked=False: self._set_dark(checked), True)
         self.a_dark.setChecked(R.setting("dark"))
+        self.a_invert = self._act("Invert color", None, lambda checked=False: self._set_invert(checked), True)
+        self.a_invert.setChecked(R.setting("invert"))
         self.a_smooth = self._act("Smooth scrolling", None,
                                   lambda checked=False: self._set_smooth(checked), True)
         self.a_smooth.setChecked(R.setting("smooth_scroll"))
@@ -4229,6 +4253,7 @@ class MainWindow(QMainWindow):
         m.addAction(self.a_zoomspeed)
         m.addSeparator()
         m.addAction(self.a_dark)
+        m.addAction(self.a_invert)
         m.addAction(self.a_smooth)
         m.addAction(self.a_markthumbs)
         m.addSeparator()
@@ -4259,6 +4284,7 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.a_refresh)
         self.toolbar.addAction(self.a_save)
         self.toolbar.addAction(self.a_home)
+        self.toolbar.addAction(self.a_find_btn)
         self.toolbar.addSeparator()
         full = {"select": "Select text (T)", "textbox": "Text box (X)"}
         for key, a in self.tool_actions.items():
@@ -4711,6 +4737,7 @@ class MainWindow(QMainWindow):
         "Simple, compact design (SumatraPDF style) - one ribbon: Menu, Refresh, Save, Home, tools, Undo, page and zoom boxes, Tabs",
         "Menu button (File, View, Edit, Settings) and Tabs button - the same drop-down style at both ends of the ribbon",
         "Dark mode for the interface - pages always keep their real colours",
+        "Invert color (Settings): optional night reading with the page colours inverted",
         "Smooth scrolling for the mouse wheel and the keyboard (arrows, Page Up / Down, Space, Home / End); can be switched off in Settings",
         "Home overview: your recent (or most opened) books with thumbnails; pin a book to keep it there",
         "Mouse zoom: hold the right button and turn the wheel - zooms at the pointer (SumatraPDF inspired)",
@@ -4857,6 +4884,7 @@ class MainWindow(QMainWindow):
         v.tb_defaults = {"c": tuple(self.recent.setting("tb_text")), "fs": float(self.recent.setting("tb_fs"))}
         v.on_tb_defaults = self._save_tb_defaults
         v.set_dark(R.setting("dark"))
+        v.set_invert(R.setting("invert"))
         v.smooth_scroll = bool(R.setting("smooth_scroll"))
 
     @staticmethod
@@ -4868,6 +4896,7 @@ class MainWindow(QMainWindow):
     def _sync_settings_checks(self):
         R = self.recent
         self.a_dark.setChecked(R.setting("dark"))
+        self.a_invert.setChecked(R.setting("invert"))
         self.a_markthumbs.setChecked(R.setting("mark_thumbs"))
         self.a_smooth.setChecked(R.setting("smooth_scroll"))
         self.hl_actions[R.setting("hl_mode")].setChecked(True)
@@ -4995,6 +5024,13 @@ class MainWindow(QMainWindow):
         self.recent.set_setting("dark", bool(on))
         for win in list(MainWindow.instances):
             win.apply_theme()
+
+    def _set_invert(self, on):
+        self.recent.set_setting("invert", bool(on))
+        for win in list(MainWindow.instances):
+            win.a_invert.setChecked(bool(on))
+        for v in self._all_views():
+            v.set_invert(bool(on))
 
     def _set_smooth(self, on):
         self.recent.set_setting("smooth_scroll", bool(on))
