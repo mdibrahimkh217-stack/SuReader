@@ -142,7 +142,11 @@ _FHV = getattr(_FH, "value", _FH)
 # How the smooth scrolling feels (lines are in tenths: 40 = 4.0 lines; times in ms)
 SMOOTH_DEFAULTS = {"sm_wheel_lines": 34, "sm_wheel_ms": 400,
                    "sm_arrow_lines": 25, "sm_arrow_ms": 170, "sm_arrow_run": 100,
-                   "sm_page_ms": 445, "sm_page_pct": 90, "sm_jump_screens": 4}
+                   "sm_page_ms": 445, "sm_page_pct": 90, "sm_jump_screens": 4,
+                   # wheel hybrid: the first sm_burst_notches notches of a run glide (each one sm_wheel_scale of a plain
+                   # notch); after that the wheel scrolls plainly (exactly like Smooth scrolling off) until it
+                   # rests for sm_burst_gap ms
+                   "sm_burst_notches": 32, "sm_burst_gap": 98, "sm_wheel_scale": 0.5}
 MARKUP_TYPES = {"highlight": "Highlight", "underline": "Underline", "strike": "StrikeOut"}
 MARKUP_LABELS = {"highlight": "highlight", "underline": "underline", "strike": "strikeout"}
 HANDLE_CURSORS = {"n": Qt.CursorShape.SizeVerCursor, "s": Qt.CursorShape.SizeVerCursor,
@@ -457,6 +461,9 @@ class PdfView(QAbstractScrollArea):
         self._sm_target = None
         self._sm_last = None
         self._sm_prev = None
+        self._wh_t = 0.0                   # wheel hybrid: time of the last notch, its direction, notches in this run
+        self._wh_up = True
+        self._wh_units = 0.0
         self._sm_timer = QTimer(self)
         self._sm_timer.setInterval(15)
         self._sm_timer.setSingleShot(True)             # re-armed after every step: no ticks pile up when drawing is slow
@@ -2653,7 +2660,7 @@ class PdfView(QAbstractScrollArea):
             return
         if (self.doc is not None and ev.pixelDelta().isNull() and delta and not ev.angleDelta().x()):
             sb = self.verticalScrollBar()          # plain wheel: Qt's own distance (48 px x lines), 15% shorter
-            sb.setValue(sb.value() - int(round(delta / 120.0 * 48 * QApplication.wheelScrollLines() * 0.85)))
+            sb.setValue(sb.value() - int(round(delta / 120.0 * self._wheel_px())))
             ev.accept()
             return
         super().wheelEvent(ev)
@@ -2709,14 +2716,26 @@ class PdfView(QAbstractScrollArea):
             return
         self._smooth_set(y, self.sm["sm_page_ms"])
 
+    def _wheel_px(self):
+        """One plain wheel notch: Qt's own distance (48 px x lines), 15% shorter."""
+        return 48 * QApplication.wheelScrollLines() * 0.85
+
     def _smooth_wheel(self, delta):
         sb = self.verticalScrollBar()
-        notch = self.sm["sm_wheel_lines"] / 10.0 * self._line_px()
-        if self._fast:                                # just zoomed: scroll plainly until the page has settled
+        step = delta / 120.0 * self._wheel_px()
+        now = time.monotonic()
+        if now - self._wh_t > self.sm["sm_burst_gap"] / 1000.0 or (delta > 0) != self._wh_up:
+            self._wh_units = 0.0                      # the wheel rested, or turned the other way: a new run
+        self._wh_t = now
+        self._wh_up = delta > 0
+        self._wh_units += abs(delta) / 120.0
+        if self._fast or self._wh_units > self.sm["sm_burst_notches"] + 1e-6:
+            if self._gliding():                       # a long fast run: finish the glide at once, then scroll plainly
+                sb.setValue(int(round(self._sm_target)))
             self._smooth_stop()
-            sb.setValue(sb.value() - int(delta / 120.0 * notch))
+            sb.setValue(sb.value() - int(round(step)))
             return
-        self._smooth_by(-delta / 120.0 * notch, self.sm["sm_wheel_ms"])
+        self._smooth_by(-step * self.sm["sm_wheel_scale"], self.sm["sm_wheel_ms"])
 
     def _smooth_step(self):
         sb = self.verticalScrollBar()
