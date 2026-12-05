@@ -8,7 +8,7 @@ Python + Qt (PyQt5/PyQt6) + PyMuPDF.
 - **Start page (Home):** an empty tab shows thumbnails of the 10 most recently opened documents (click to open, right-click to remove or pin, "Hide ..." to turn it off). **Pin** a book (pin icon on its thumbnail) to keep it there - pinned books are not counted in the 10. Settings > Home overview switches to "Frequently read" (most opened first)
 - A **Menu ▾** button (File, View, Edit, Settings) at the left end of the ribbon and a **Tabs ▾** drop-down listing every open tab at the right end; tabs: Ctrl+O / Ctrl+W / Ctrl+Tab; **File → Open Recent** (last 10 documents)
 - **Invert color** (Settings): optional night reading with inverted page colours - the interface keeps its own colours
-- **Smooth scrolling** with the mouse wheel and the keyboard (arrows, Page Up / Down, Space, Home / End); Settings > Smooth scrolling switches it off
+- **Smooth scrolling** with the mouse wheel and the keyboard (arrows, Page Up / Down, Space, Home / End); the wheel follows your speed (slow turns glide gently, fast turns cover more distance) and learns your hand and mouse; Settings > Smooth scrolling switches it off
 - Single page, **facing (two pages)** and **book** views (Ctrl+6 / 7 / 8)
 - **Annotations:** highlight, underline, strikeout, pen, notes, text boxes; each tool has its own colour (Edit menu or right-click menu); delete from the right-click menu. Save asks "save to this same file?" (Yes = replace, No = choose another file); saves are written to a temporary file and verified before the original is replaced; closing with unsaved annotations asks again
 - Text selection / copy, **search** (Ctrl+F, F3 / Shift+F3), **links** (internal, named destinations, http/mailto), Alt+Left to go back

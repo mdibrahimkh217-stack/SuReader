@@ -3,6 +3,15 @@
 All notable changes to SuReader. The newest version is on top; the same notes appear on the
 [Releases page](https://github.com/mdibrahimkh217-stack/SuReader/releases).
 
+## 2.2.2
+### Improved
+- **Mouse wheel scrolling now follows how fast you turn the wheel.**
+  - **Turn it slowly** (reading): each click glides a short, gentle way, easy on the eyes.
+  - **Turn it faster:** each click goes further and the glide gets shorter, up to the same distance as with smooth scrolling off, so you can cross a long book quickly.
+  - **No sudden switch.** Version 2.2.1 changed style after a fixed number of clicks or a 0.1 s pause, so the same movement of the hand could land on a different page from one try to the next. The change from gentle to fast is now gradual, so the same movement gives the same result.
+  - **It learns your hand.** What counts as "fast" adjusts to the way you turn the wheel, so a new mouse, a free-spinning wheel or a different person settles in within a few spins.
+  - Touchpads, the keyboard and smooth scrolling switched off are unchanged. For tinkerers, the values are the `sm_rate_*` and `sm_wheel_scale` entries in `SMOOTH_DEFAULTS` in `sureader.py`.
+
 ## 2.2.1
 ### Changed
 - **Mouse wheel, smooth scrolling:** a slow notch glides half as far as a plain notch; a long fast run (more than 32 notches with less than 0.1 s between them) switches to plain scrolling, exactly like smooth scrolling off, and glides again after the wheel rests. The values are `sm_wheel_scale`, `sm_burst_notches` and `sm_burst_gap` in `SMOOTH_DEFAULTS`.

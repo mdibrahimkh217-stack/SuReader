@@ -113,7 +113,7 @@ def run_exec(obj, *a):
 
 
 APP_NAME = "SuReader"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 APP_URL = "https://github.com/mdibrahimkh217-stack/SuReader"
 BASE = 96.0 / 72.0          # 100% zoom == 96 dpi, like SumatraPDF
 MIN_Z, MAX_Z = 0.05 * BASE, 64 * BASE
@@ -143,10 +143,11 @@ _FHV = getattr(_FH, "value", _FH)
 SMOOTH_DEFAULTS = {"sm_wheel_lines": 34, "sm_wheel_ms": 400,
                    "sm_arrow_lines": 25, "sm_arrow_ms": 170, "sm_arrow_run": 100,
                    "sm_page_ms": 445, "sm_page_pct": 90, "sm_jump_screens": 4,
-                   # wheel hybrid: the first sm_burst_notches notches of a run glide (each one sm_wheel_scale of a plain
-                   # notch); after that the wheel scrolls plainly (exactly like Smooth scrolling off) until it
-                   # rests for sm_burst_gap ms
-                   "sm_burst_notches": 32, "sm_burst_gap": 98, "sm_wheel_scale": 0.5}
+                   # wheel: the more notches per second the hand turns (remembered for sm_rate_tau ms), the further
+                   # each notch goes, from sm_wheel_scale of a plain notch up to a whole one, and the less it glides.
+                   # sm_rate_lo..sm_rate_hi (notches/s) is the ramp; sm_rate_hi follows the user's own fast turns.
+                   "sm_wheel_scale": 0.5, "sm_rate_tau": 1000, "sm_rate_lo": 8.0, "sm_rate_hi": 32.0,
+                   "sm_rate_hi_min": 20.0, "sm_rate_hi_max": 48.0, "sm_rate_learn": 0.2}
 MARKUP_TYPES = {"highlight": "Highlight", "underline": "Underline", "strike": "StrikeOut"}
 MARKUP_LABELS = {"highlight": "highlight", "underline": "underline", "strike": "strikeout"}
 HANDLE_CURSORS = {"n": Qt.CursorShape.SizeVerCursor, "s": Qt.CursorShape.SizeVerCursor,
@@ -461,9 +462,13 @@ class PdfView(QAbstractScrollArea):
         self._sm_target = None
         self._sm_last = None
         self._sm_prev = None
-        self._wh_t = 0.0                   # wheel hybrid: time of the last notch, its direction, notches in this run
+        self._wh_t = 0.0                   # wheel: time of the last notch, its direction, how fast the hand is turning
         self._wh_up = True
-        self._wh_units = 0.0
+        self._wh_rate = 0.0                # notches per second, with a fading memory
+        self._wh_peak = 0.0                # the fastest it got in this run of turning
+        self._wh_n = 0
+        self._wh_t0 = 0.0                  # when this run of turning began
+        self._wh_hi = float(SMOOTH_DEFAULTS["sm_rate_hi"])   # learned: the rate that counts as "fast" for this hand
         self._sm_timer = QTimer(self)
         self._sm_timer.setInterval(15)
         self._sm_timer.setSingleShot(True)             # re-armed after every step: no ticks pile up when drawing is slow
@@ -2721,21 +2726,39 @@ class PdfView(QAbstractScrollArea):
         return 48 * QApplication.wheelScrollLines() * 0.85
 
     def _smooth_wheel(self, delta):
-        sb = self.verticalScrollBar()
-        step = delta / 120.0 * self._wheel_px()
+        """Speed-aware wheel: slow turns glide a short way, fast turns scroll plainly, with a smooth ramp between."""
+        sm, sb = self.sm, self.verticalScrollBar()
         now = time.monotonic()
-        if now - self._wh_t > self.sm["sm_burst_gap"] / 1000.0 or (delta > 0) != self._wh_up:
-            self._wh_units = 0.0                      # the wheel rested, or turned the other way: a new run
-        self._wh_t = now
-        self._wh_up = delta > 0
-        self._wh_units += abs(delta) / 120.0
-        if self._fast or self._wh_units > self.sm["sm_burst_notches"] + 1e-6:
-            if self._gliding():                       # a long fast run: finish the glide at once, then scroll plainly
+        dt = now - self._wh_t
+        tau = sm["sm_rate_tau"] / 1000.0
+        if dt > 0.7:                                   # a run of turning ended: learn how fast this hand goes
+            dur = self._wh_t - self._wh_t0
+            if self._wh_n >= 10 and dur >= 0.8 and self._wh_peak > sm["sm_rate_lo"] * 1.5:
+                top = self._wh_peak / (1.0 - math.exp(-dur / tau))     # the steady rate this run was heading for
+                k = sm["sm_rate_learn"]
+                self._wh_hi = max(sm["sm_rate_hi_min"], min(sm["sm_rate_hi_max"],
+                                  (1 - k) * self._wh_hi + k * 1.1 * top))
+            self._wh_peak, self._wh_n, self._wh_t0 = 0.0, 0, now
+        self._wh_rate *= math.exp(-min(dt, 30.0) / tau)
+        if (delta > 0) != self._wh_up:
+            self._wh_rate *= 0.3                       # turned the other way: ease off, do not start over
+        self._wh_t, self._wh_up = now, delta > 0
+        units = abs(delta) / 120.0
+        self._wh_rate += units / tau
+        self._wh_peak = max(self._wh_peak, self._wh_rate)
+        self._wh_n += 1
+        lo = sm["sm_rate_lo"]
+        x = max(0.0, min(1.0, (self._wh_rate - lo) / max(1.0, self._wh_hi - lo)))
+        f = x * x * (3 - 2 * x)                        # 0 = slow, careful turning; 1 = fast, wants to get there
+        scale = sm["sm_wheel_scale"]
+        step = delta / 120.0 * self._wheel_px() * (scale + (1.0 - scale) * f)
+        if self._fast or f >= 0.97:
+            if self._gliding():                        # fast: finish the glide at once, then scroll plainly
                 sb.setValue(int(round(self._sm_target)))
             self._smooth_stop()
             sb.setValue(sb.value() - int(round(step)))
             return
-        self._smooth_by(-step * self.sm["sm_wheel_scale"], self.sm["sm_wheel_ms"])
+        self._smooth_by(-step, max(60.0, sm["sm_wheel_ms"] * (1.0 - f)))
 
     def _smooth_step(self):
         sb = self.verticalScrollBar()
