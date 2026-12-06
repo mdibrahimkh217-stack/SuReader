@@ -3,6 +3,15 @@
 All notable changes to SuReader. The newest version is on top; the same notes appear on the
 [Releases page](https://github.com/mdibrahimkh217-stack/SuReader/releases).
 
+## 2.3.0
+### Improved
+- **One memory limit for the whole app.** All open documents together now never use more than a quarter of the memory that is free, no matter how many tabs are open, how big the documents are or how far you zoom in. Tabs in the background keep only a small part (about 5 %); the tab you are reading gets the rest. When memory is free and only a light document is open, SuReader prepares more pages ahead so scrolling back is instant. When another program needs memory (a browser, for example), SuReader gives its pages back at once. Only the pages on the screen are always kept. There is no setting for this.
+
+- **Zooming in far can no longer freeze the computer.** Drawing one page needs about three times the size of the finished picture for a moment. SuReader now checks the free memory right before drawing and never lets one page take more than a quarter of it. If a page would need more (a very big zoom on a computer with little free memory), it is drawn less sharp instead, with a short note on the screen, and becomes sharp again when memory is free. Pages that are not on screen are not prepared ahead in that case.
+
+### Fixed
+- **Pages you had already seen stayed in memory.** SuReader forgot a page's sharp picture when you moved away from it, but a second copy of the picture was never released, so the memory used was higher than intended. Both copies are now released together.
+
 ## 2.2.2
 ### Improved
 - **Mouse wheel scrolling now follows how fast you turn the wheel.**

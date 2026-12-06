@@ -19,7 +19,7 @@ Python + Qt (PyQt5/PyQt6) + PyMuPDF.
 ## What's new in 2.0
 - **Undo / Redo** (Edit menu, Ctrl+Z / Ctrl+Y) for every change: highlights, underlines, pen strokes, notes, text boxes, deletions, edits.
 - **Settings menu:** zoom speed, dark mode (the pages keep their real colours), smooth scrolling on/off,
-  bookmarks with thumbnails on/off, highlight mode. The mouse wheel always zooms the same way (wheel up = zoom in, wheel down = zoom out, + / −) and about 5 % of the book around the page you read is kept ready, for every PDF - neither has a setting.
+  bookmarks with thumbnails on/off, highlight mode. The mouse wheel always zooms the same way (wheel up = zoom in, wheel down = zoom out, + / −) and the memory SuReader uses for page pictures is managed for the whole app: all tabs together never use more than a quarter of the free memory, however many documents are open or how far you zoom, and background tabs keep only a small part (about 5 %). When memory is free and few pages are open, SuReader prepares more pages ahead; when another program needs memory, it lets them go at once - neither has a setting.
 - **Highlight modes:** *with selection* (draw a rectangle, resize / move it, ✔ or Enter to apply, ✕ or Esc to cancel),
   *with select text*, or **Automatic** (text selection over text, rectangle over images / figures; Alt forces the rectangle).
 - **Remove part of a highlight / underline / strikeout:** select the text with the Select-text tool, then right-click or open Menu > Edit: "Remove ... from selection" appears only when the selected text is marked.

@@ -36,11 +36,13 @@ import os
 import platform
 import re
 import gc
+import ctypes
 import json
 import bisect
 import math
 import contextlib
 import time
+import weakref
 import hashlib
 import traceback
 from bisect import bisect_right
@@ -113,12 +115,146 @@ def run_exec(obj, *a):
 
 
 APP_NAME = "SuReader"
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.3.0"
 APP_URL = "https://github.com/mdibrahimkh217-stack/SuReader"
 BASE = 96.0 / 72.0          # 100% zoom == 96 dpi, like SumatraPDF
 MIN_Z, MAX_Z = 0.05 * BASE, 64 * BASE
 MARGIN, GAP = 10, 10
 FULL_RENDER_LIMIT = 16_000_000   # pixels; bigger pages are rendered clipped
+
+# Memory budget of the whole app (all tabs together): never less than MEM_FLOOR and never more than
+# MEM_SHARE of the memory that is free for it. "Free for it" = what the system still has available
+# plus what the app already holds in its caches, so the limit does not shrink just because the app
+# itself is using memory, but it does shrink when another program takes memory.
+MEM_SHARE = 0.25        # hard upper limit of the page caches of ALL tabs together
+MEM_FLOOR = 0.05        # background tabs together keep at most this much; the open tab gets the rest
+MEM_GROW_FILL = 0.9     # grow only while the caches are below this part of the limit
+MEM_TICK_MS = 1000      # how often memory is checked
+MEM_ZOOM_STABLE = 3.0   # seconds the zoom must stay unchanged before growing
+MEM_IDLE = 1.0          # seconds scrolling must have stopped before growing
+PEAK_SHARE = 0.25       # drawing ONE page may use at most this share of the memory free at that moment
+PEAK_FACTOR = 3.3       # measured: drawing a page needs ~3x the size of its finished picture for a moment
+LOW_KEEP = 160          # low-resolution previews kept per tab (fewer under memory pressure)
+LOW_KEEP_TIGHT = 30
+
+def _mem_available():
+    """MemAvailable from /proc/meminfo in bytes, or None when it cannot be read."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return None
+
+
+def _release_memory():
+    """Give freed memory back to the system."""
+    try:
+        gc.collect()
+        with contextlib.suppress(Exception):
+            pymupdf.TOOLS.store_shrink(100)       # MuPDF's own cache of decoded images / glyphs
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+class MemoryGovernor(QObject):
+    """One memory budget for the whole app. Every PdfView registers here; once a second the governor
+    measures what all the page caches hold and tells each tab how many pages around the view it may
+    keep. Background tabs are cut back first, the open tab gets the rest, and the total never goes
+    above MEM_SHARE. Only the pages that are on screen are always kept."""
+
+    def __init__(self):
+        super().__init__()
+        self.views = weakref.WeakSet()
+        self.extras = weakref.WeakSet()      # other caches (thumbnails): need _mem_bytes() / _mem_shrink()
+        self.mem_fn = _mem_available
+        self.stats = {}
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.tick)
+        self._timer.start(MEM_TICK_MS)
+
+    def register(self, view):
+        self.views.add(view)
+
+    def register_extra(self, obj):
+        self.extras.add(obj)
+
+    def poke(self):
+        QTimer.singleShot(0, self.tick)
+
+    def tick(self):
+        """A failure here must never reach the user: fall back to the smallest safe state."""
+        try:
+            self._tick()
+        except Exception:
+            with contextlib.suppress(Exception):
+                for v in list(self.views):
+                    v._apply_half(0, hidden=not v.isVisible(), tight=True)
+
+    def _tick(self):
+        views = [v for v in list(self.views) if v.doc is not None and v.sizes]
+        if not views:
+            return
+        now = time.monotonic()
+        avail = self.mem_fn()
+        act = [v for v in views if v.isVisible()]
+        hid = [v for v in views if not v.isVisible()]
+        if avail is None:                                    # cannot measure: small and fixed
+            for v in hid:
+                v._apply_half(0, hidden=True, tight=True)
+            for v in act:
+                v._apply_half(min(v._half, 2), hidden=False, tight=True)
+            return
+        extra = list(self.extras)
+        used = sum(v._cache_bytes() for v in views) + sum(e._mem_bytes() for e in extra)
+        base = avail + used
+        cap, floor = MEM_SHARE * base, MEM_FLOOR * base
+        before = used
+        over = used > cap
+        if over:
+            for e in extra:
+                e._mem_shrink()
+        # 1) background tabs: together at most MEM_FLOOR
+        for v in hid:
+            allow = floor / len(hid)
+            pb, nv = v._page_bytes(), v._nvis()
+            pages = int(allow // pb)
+            if pages < nv:
+                v._apply_half(0, hidden=True, tight=True, drop_all=True)
+            else:
+                v._apply_half(min(v._half, (pages - nv) // 2), hidden=True, tight=True)
+        # 2) open tab(s): everything that is left of the limit
+        left = cap - sum(v._cache_bytes() for v in hid) - sum(e._mem_bytes() for e in extra)
+        for v in act:
+            mine = v._cache_bytes()
+            allow = max(0.0, left / len(act))
+            pb, nv = v._page_bytes(), v._nvis()
+            hmax = max(0, (int(allow // pb) - nv) // 2)
+            tight = mine > allow
+            if v._half > hmax or tight:
+                v._apply_half(min(v._half, hmax), hidden=False, tight=True)
+            elif (mine < MEM_GROW_FILL * allow and v._zoom_age(now) > MEM_ZOOM_STABLE
+                  and now - v._last_scroll > MEM_IDLE):
+                top = min(int((MEM_GROW_FILL * allow) // pb - nv) // 2, len(v.sizes))
+                if top > v._half:
+                    v._apply_half(v._half + max(1, (top - v._half) // 6), hidden=False, tight=False)
+        after = sum(v._cache_bytes() for v in views) + sum(e._mem_bytes() for e in extra)
+        self.stats = dict(avail=avail, used=after, cap=cap, floor=floor, tabs=len(views))
+        if before - after > 64 * 1024 * 1024:
+            _release_memory()
+
+
+_GOV = None
+
+
+def _governor():
+    global _GOV
+    if _GOV is None:
+        _GOV = MemoryGovernor()
+    return _GOV
 
 TOOLS = [("hand", "Hand", "H"), ("select", "Select", "T"),
          ("highlight", "Highlight", "L"), ("underline", "Underline", "U"),
@@ -517,6 +653,12 @@ class PdfView(QAbstractScrollArea):
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
         self._render_timer.timeout.connect(self._render_step)
+        self._half = 1                     # pages kept on each side of the view; set by the MemoryGovernor
+        self._soft = set()                 # cache keys drawn at reduced sharpness (too little free memory)
+        self._lowmem = False               # a page on screen is shown reduced / not drawn: tell the user
+        self._low_max = LOW_KEEP
+        self._zoom_seen, self._zoom_t = self.zoom, 0.0
+        _governor().register(self)
 
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
@@ -1026,23 +1168,47 @@ class PdfView(QAbstractScrollArea):
             h = min(h, max(1, int(400 / self._render_ms)))
         return h
 
+    def _peak_budget(self):
+        """Most memory one page may need while it is being drawn (None = cannot be measured)."""
+        avail = _governor().mem_fn()
+        return None if avail is None else PEAK_SHARE * avail
+
+    def _draw_need(self, i, z, dpr):
+        w, h = self.sizes[i]
+        return w * z * dpr * h * z * dpr * 3 * PEAK_FACTOR
+
+    def _fits(self, i, z, dpr):
+        budget = self._peak_budget()
+        return budget is None or self._draw_need(i, z, dpr) <= budget
+
     def _render_exact(self, i, key, z, dpr):
         t0 = time.perf_counter()
+        ze, soft = z, False
+        budget = self._peak_budget()
+        if budget is not None:
+            need = self._draw_need(i, z, dpr)
+            if need > budget:                      # not enough free memory for a sharp page: draw it smaller
+                ze, soft = z * math.sqrt(budget / need) * 0.95, True
         try:
-            pix = self.doc[i].get_pixmap(matrix=pymupdf.Matrix(z * dpr, z * dpr), alpha=False)
+            if soft and ze * dpr * min(self.sizes[i]) < 16:
+                raise MemoryError("no memory")
+            pix = self.doc[i].get_pixmap(matrix=pymupdf.Matrix(ze * dpr, ze * dpr), alpha=False)
             img = self._qimage(pix)
+            del pix
         except Exception:
             img = QImage(8, 8, QImage.Format.Format_RGB32)       # unreadable page: don't retry forever
             img.fill(QColor("white"))
         self.cache[key] = img
+        (self._soft.add if soft else self._soft.discard)(key)
         self._note_render(t0)
         self._trim_cache()
+        self._soft &= set(self.cache)
         self.last[i] = (z, img)
 
     def render_half(self):
-        """Pages kept rendered on each side of the visible pages: render_pct % of the book, half behind
-        and half ahead (at least one page)."""
-        return max(1, int(round(len(self.sizes) * self.render_pct / 200.0)))
+        """Pages kept rendered on each side of the visible pages. The MemoryGovernor sets it from the
+        memory budget of the whole app (it can be 0: then only the pages on screen are kept)."""
+        return max(0, self._half)
 
     def _trim_cache(self):
         """Forget rendered pages that are further than render_half() from the visible pages (or that
@@ -1055,6 +1221,48 @@ class PdfView(QAbstractScrollArea):
         z, dpr = round(self.zoom, 4), self.devicePixelRatioF()
         for k in [k for k in self.cache if not (lo <= k[0] <= hi) or k[1] != z or k[2] != dpr]:
             del self.cache[k]
+        for i in [i for i in self.last if not (lo <= i <= hi)]:
+            del self.last[i]            # the old picture would otherwise stay in RAM
+
+    def _nvis(self):
+        return max(1, len(self._visible_pages()))
+
+    def _page_bytes(self):
+        """Bytes of one rendered page at the current zoom (average of the visible pages)."""
+        vis = self._visible_pages() or [0]
+        z, dpr = self.zoom, self.devicePixelRatioF()
+        tot = sum(self.sizes[i][0] * z * dpr * self.sizes[i][1] * z * dpr * 4 for i in vis if i < len(self.sizes))
+        return max(1.0, tot / len(vis))
+
+    def _cache_bytes(self):
+        """Memory held by this tab's page pictures (sharp pages, their old copies and the previews)."""
+        seen, tot = set(), 0
+        for img in list(self.cache.values()) + [v[1] for v in self.last.values()] + list(self.low.values()):
+            k = img.cacheKey()
+            if k not in seen:
+                seen.add(k)
+                tot += img.bytesPerLine() * img.height()
+        return tot
+
+    def _zoom_age(self, now):
+        if round(self.zoom, 4) != round(self._zoom_seen, 4):
+            self._zoom_seen, self._zoom_t = self.zoom, now
+        return now - self._zoom_t
+
+    def _apply_half(self, h, hidden=False, tight=False, drop_all=False):
+        """Used by the MemoryGovernor: set how many pages are kept around the view."""
+        grew = h > self._half
+        self._half = max(0, int(h))
+        self._low_max = 0 if hidden else (LOW_KEEP_TIGHT if tight else LOW_KEEP)
+        if drop_all:
+            self.cache.clear()
+            self.last.clear()
+        else:
+            self._trim_cache()
+        while len(self.low) > self._low_max:
+            self.low.popitem(last=False)
+        if grew and not hidden:
+            self._schedule_render()
 
     def _render_low(self, i, z, dpr):
         t0 = time.perf_counter()
@@ -1067,7 +1275,7 @@ class PdfView(QAbstractScrollArea):
             img.fill(QColor("white"))
         self.low[i] = img
         self._note_render(t0)
-        while len(self.low) > 160:
+        while len(self.low) > self._low_max:
             self.low.popitem(last=False)
 
     def _render_step(self):
@@ -1082,6 +1290,7 @@ class PdfView(QAbstractScrollArea):
         vis = self._visible_pages()
         vis.sort(key=lambda i: abs(self.page_pos[i][1] - vs + self.sizes[i][1] * z / 2 - vh / 2))
         cands = list(vis)
+        vis_set = set(vis)
         if not scrolling and vis:                         # idle: also prepare the pages around, nearest first
             lo, hi = min(vis), max(vis)
             for d in range(1, self._prefetch_half() + 1):
@@ -1090,8 +1299,10 @@ class PdfView(QAbstractScrollArea):
             if self.sizes[i][0] * z * dpr * self.sizes[i][1] * z * dpr > FULL_RENDER_LIMIT:
                 continue
             key = (i, round(z, 4), dpr)
-            if key in self.cache:
+            if key in self.cache and key not in self._soft:
                 continue
+            if (key in self._soft or i not in vis_set) and not self._fits(i, z, dpr):
+                continue                       # no memory for a sharp page: keep the reduced one, don't prefetch
             if scrolling:
                 if i not in self.last and i not in self.low:
                     self._render_low(i, z, dpr)
@@ -2536,6 +2747,8 @@ class PdfView(QAbstractScrollArea):
             if img is not None:
                 self.cache.move_to_end(key)
                 p.drawImage(QRectF(x, y, w, h), img)
+                if key in self._soft:
+                    self._lowmem = True
                 return
             # not rendered yet: show the best stand-in now, the sharp page follows in the background
             self._need = True
@@ -2553,6 +2766,10 @@ class PdfView(QAbstractScrollArea):
             l, t = max(0.0, -x) / z, max(0.0, -y) / z
             r, b = min(w, vw - x) / z, min(h, vh - y) / z
             if r <= l or b <= t:
+                return
+            budget = self._peak_budget()
+            if budget is not None and (r - l) * (b - t) * (z * dpr) ** 2 * 3 * PEAK_FACTOR > budget:
+                self._lowmem = True          # not enough free memory even for the visible part: leave it blank
                 return
             pix = self.doc[i].get_pixmap(matrix=pymupdf.Matrix(z * dpr, z * dpr),
                                          clip=pymupdf.Rect(l, t, r, b), alpha=False)
@@ -2611,6 +2828,7 @@ class PdfView(QAbstractScrollArea):
         hs, vs = self.horizontalScrollBar().value(), self.verticalScrollBar().value()
         vh, xo, z = self.viewport().height(), self._x_off(), self.zoom
         self._need = False
+        self._lowmem = False
         for r in range(max(0, bisect_right(self.row_tops, vs) - 1), len(self.rows)):
             top = self.row_tops[r] - vs
             if top > vh:
@@ -2626,6 +2844,14 @@ class PdfView(QAbstractScrollArea):
                 self._paint_overlays(p, i, x, y)
                 self._paint_tb(p, i, x, y)
         self._place_tb_ui()
+        if self._lowmem:
+            msg = "Low memory: pages are shown less sharp. Zoom out or close other programs."
+            fm = p.fontMetrics()
+            bw, bh = fm.horizontalAdvance(msg) + 24, fm.height() + 12
+            bx = (self.viewport().width() - bw) // 2
+            p.fillRect(QRectF(bx, 8, bw, bh), QColor(40, 40, 40, 215))
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QRectF(bx, 8, bw, bh), int(Qt.AlignmentFlag.AlignCenter), msg)
         if self._need:
             self._schedule_render(30 if (time.monotonic() - self._last_scroll) < self._quiet() else 0)
 
@@ -3029,6 +3255,7 @@ class ThumbView(QAbstractScrollArea):
         self.tops = [0]                  # y of every cell (+ the total height at the end)
         self.pix = OrderedDict()
         self.render_fn = None
+        _governor().register_extra(self)
         self._last_scroll = 0.0
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.verticalScrollBar().setSingleStep(80)
@@ -3140,6 +3367,15 @@ class ThumbView(QAbstractScrollArea):
             self.viewport().update()
             self._sched()
             return
+
+    def _mem_bytes(self):
+        """For the MemoryGovernor: memory held by the thumbnails."""
+        return sum(pm.width() * pm.height() * 4 for pm in list(self.pix.values()) if not pm.isNull())
+
+    def _mem_shrink(self):
+        """Under memory pressure keep only the thumbnails near the visible ones (they are cheap to redo)."""
+        while len(self.pix) > 60:
+            self.pix.popitem(last=False)
 
     def invalidate(self, i):
         if i in self.pix:
@@ -5208,6 +5444,7 @@ class MainWindow(QMainWindow):
             self.new_tab()
 
     def _tab_changed(self, idx):
+        _governor().poke()                 # the open tab gets the memory budget, the others give it up
         v = self.tabs.widget(idx)
         if v is None:
             self.sidebar.set_view(None)
