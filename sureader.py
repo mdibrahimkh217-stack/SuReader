@@ -24,7 +24,7 @@ Run:           python3 sureader.py [a.pdf b.pdf ...]
 * Save            Ctrl+S asks "save to this same file?" (Yes = replace, No = choose another file);
                   Ctrl+Shift+S save as;  closing a tab/app with unsaved annotations asks too
 * Menu button     left end of the ribbon: File, View, Edit, Settings
-* Tabs button     right end of the ribbon: drop-down list of all open tabs
+* Tabs button     right end of the ribbon: list of all open tabs, 60 per page, close buttons, Close all
 * Settings > Opening PDFs: tab mode (default) or window mode (each PDF in its own window, no tab bar)
 * Settings > Colors: 7 CMYK colours for each of highlight / underline / strikeout / pen
 * Settings > Session: start new / restore the previous session / ask every time
@@ -115,7 +115,7 @@ def run_exec(obj, *a):
 
 
 APP_NAME = "SuReader"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.6.0"
 APP_URL = "https://github.com/mdibrahimkh217-stack/SuReader"
 BASE = 96.0 / 72.0          # 100% zoom == 96 dpi, like SumatraPDF
 MIN_Z, MAX_Z = 0.05 * BASE, 64 * BASE
@@ -498,6 +498,7 @@ class TbPill(QFrame):
     color_clicked = pyqtSignal()
     delete_clicked = pyqtSignal()
     grabbed = pyqtSignal()                # the mouse went down on the bar: the box keeps being edited
+    rotate_clicked = pyqtSignal(int)      # -90 / +90: turn the box
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -522,7 +523,19 @@ class TbPill(QFrame):
         self.del_btn.setToolTip("Delete the text box")
         self.del_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.del_btn.clicked.connect(lambda checked=False: self.delete_clicked.emit())
-        for w_ in (self.color_btn, self.del_btn):
+        self.rotl_btn, self.rotr_btn = QToolButton(), QToolButton()
+        for b_, txt, tip, d_ in ((self.rotl_btn, "\u21ba", "Turn the text box left (90\u00b0)", -90),
+                                 (self.rotr_btn, "\u21bb", "Turn the text box right (90\u00b0)", 90)):
+            b_.setText(txt)
+            b_.setFixedSize(26, 26)
+            b_.setAutoRaise(True)
+            b_.setToolTip(tip)
+            b_.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            f_ = b_.font()
+            f_.setPointSize(f_.pointSize() + 4)
+            b_.setFont(f_)
+            b_.clicked.connect(lambda checked=False, d=d_: self.rotate_clicked.emit(d))
+        for w_ in (self.color_btn, self.rotl_btn, self.rotr_btn, self.del_btn):
             w_.pressed.connect(self.grabbed.emit)
             lay.addWidget(w_)
         self.hide()
@@ -557,7 +570,9 @@ class PdfView(QAbstractScrollArea):
         self.doc = None
         self.path = None
         self.modified = False
-        self.sizes = []        # (w, h) in PDF points
+        self.sizes = []        # (w, h) of each page in PDF points, NOT rotated: the space of text and annotations
+        self.rots = []         # rotation of each page (0, 90, 180, 270): saved in the PDF itself
+        self.dsizes = []       # (w, h) of each page as it is shown (width and height swap at 90 / 270)
         self.rows = []         # list of rows; each row is a list of page indexes (-1 = blank)
         self.row_tops, self.row_hs = [], []
         self.page_pos, self.page_row = {}, {}
@@ -748,7 +763,7 @@ class PdfView(QAbstractScrollArea):
         if self.home is not None:
             self.home.hide()
         self._sync_scrollbars()
-        self.sizes = [(p.rect.width, p.rect.height) for p in doc]
+        self._read_geometry(doc)
         self.cache.clear()
         self.last.clear()
         self.words_cache.clear()
@@ -966,6 +981,7 @@ class PdfView(QAbstractScrollArea):
             except Exception:
                 pass
             self.invalidate(i)
+        self._refresh_geometry(sorted(self.touched))          # a rotation may have come or gone
         self._changed()
         return True
 
@@ -987,8 +1003,98 @@ class PdfView(QAbstractScrollArea):
         else:  # book: cover page alone on the right
             self.rows = [[-1, 0]] + [[i, i + 1] if i + 1 < n else [i] for i in range(1, n, 2)]
 
+    @staticmethod
+    def _page_geometry(p):
+        r = p.rect                                   # as shown (rotation applied)
+        rot = p.rotation % 360
+        if rot in (90, 270):
+            return (r.height, r.width), rot, (r.width, r.height)
+        return (r.width, r.height), rot, (r.width, r.height)
+
+    def _read_geometry(self, doc):
+        self.sizes, self.rots, self.dsizes = [], [], []
+        for p in doc:
+            nat, rot, dis = self._page_geometry(p)
+            self.sizes.append(nat)
+            self.rots.append(rot)
+            self.dsizes.append(dis)
+
+    def _n2d(self, i, x, y):
+        """Point of the page's own space (text, annotations) -> point of the page as it is shown."""
+        r = self.rots[i] if i < len(self.rots) else 0
+        if r == 0:
+            return x, y
+        W, H = self.sizes[i]
+        if r == 90:
+            return H - y, x
+        if r == 180:
+            return W - x, H - y
+        return y, W - x
+
+    def _d2n(self, i, X, Y):
+        r = self.rots[i] if i < len(self.rots) else 0
+        if r == 0:
+            return X, Y
+        W, H = self.sizes[i]
+        if r == 90:
+            return Y, H - X
+        if r == 180:
+            return W - X, H - Y
+        return W - Y, X
+
+    def _n2d_rect(self, i, r):
+        a, b = self._n2d(i, r.x0, r.y0), self._n2d(i, r.x1, r.y1)
+        return pymupdf.Rect(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+
+    def _d2n_rect(self, i, r):
+        a, b = self._d2n(i, r.x0, r.y0), self._d2n(i, r.x1, r.y1)
+        return pymupdf.Rect(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+
+    def _refresh_geometry(self, pages):
+        """Read size and rotation of `pages` again (after a rotation, undo or redo) and lay out again.
+        Returns the pages whose shape changed."""
+        changed = []
+        for i in pages:
+            if not 0 <= i < len(self.sizes):
+                continue
+            try:
+                pg = self.doc.load_page(i)
+                g = self._page_geometry(pg)
+                del pg
+            except Exception:
+                continue
+            if g != (self.sizes[i], self.rots[i], self.dsizes[i]):
+                self.sizes[i], self.rots[i], self.dsizes[i] = g
+                changed.append(i)
+        if changed:
+            for i in changed:
+                self.last.pop(i, None)
+                self.invalidate(i)
+            self._apply_fit(changed[0])              # the changed page is shown, whatever the zoom setting
+        return changed
+
+    def rotate_page(self, i, delta):
+        """Turn page i by `delta` degrees (90 = clockwise). It is written into the PDF, so it is saved
+        with the file, and it is one undoable step like an annotation."""
+        if self.doc is None or not self.sizes:
+            return False
+        if not self.doc.is_pdf:
+            QMessageBox.information(self, "Rotate", "Pages can be rotated in PDF files only.")
+            return False
+        i = max(0, min(len(self.sizes) - 1, i))
+        self._tb_end_edit(True)
+        self.sel = None
+        self.rect_sel = None
+        self._rect_drag = None
+        new = (self.rots[i] + delta) % 360
+        with self.op("Rotate right" if delta > 0 else "Rotate left"):
+            self.doc[i].set_rotation(new)
+        self._touch([i])
+        self._refresh_geometry([i])
+        return True
+
     def _psize(self, row, i):
-        return self.sizes[i if i >= 0 else row[1]]
+        return self.dsizes[i if i >= 0 else row[1]]
 
     def _relayout(self):
         if not self.sizes:
@@ -1000,7 +1106,7 @@ class PdfView(QAbstractScrollArea):
         for row in self.rows:
             ws = [self._psize(row, i)[0] * z for i in row]
             widths.append(sum(ws) + GAP * (len(row) - 1))
-            heights.append(max(self.sizes[i][1] for i in row if i >= 0) * z)
+            heights.append(max(self.dsizes[i][1] for i in row if i >= 0) * z)
         maxw = max(widths)
         self.cw = int(maxw + 2 * MARGIN)
         self.row_tops, self.page_pos, self.page_row = [], {}, {}
@@ -1039,13 +1145,14 @@ class PdfView(QAbstractScrollArea):
             if i < 0:
                 continue
             x, _ = self.page_pos[i]
-            w = self.sizes[i][0] * z
+            w = self.dsizes[i][0] * z
             d = 0 if x <= xc <= x + w else min(abs(xc - x), abs(xc - x - w))
             if best is None or d < best[0]:
                 best = (d, i)
         i = best[1]
         x, y = self.page_pos[i]
-        return i, (xc - x) / z, (yc - y) / z
+        nx, ny = self._d2n(i, (xc - x) / z, (yc - y) / z)
+        return i, nx, ny
 
     # ---------------------------------------------------------------- zoom
     def set_zoom(self, new_zoom, anchor=None, keep_fit=False):
@@ -1064,6 +1171,7 @@ class PdfView(QAbstractScrollArea):
             self.fit = None
         self._relayout()
         x, y = self.page_pos[i]
+        px, py = self._n2d(i, px, py)
         self.horizontalScrollBar().setValue(round(x + px * new_zoom + self._x_off() - mx))
         self.verticalScrollBar().setValue(round(y + py * new_zoom - my))
         self.viewport().update()
@@ -1077,12 +1185,12 @@ class PdfView(QAbstractScrollArea):
     def _fit_zoom(self, cur):
         vp = self.viewport().size()
         if self.mode == "single":
-            wpt, hpt = self.sizes[cur]
+            wpt, hpt = self.dsizes[cur]
             cols = 1
         else:
             wpt = max(sum(self._psize(r, i)[0] for i in r) for r in self.rows)
             row = self.rows[self.page_row.get(cur, 0)]
-            hpt = max(self.sizes[i][1] for i in row if i >= 0)
+            hpt = max(self.dsizes[i][1] for i in row if i >= 0)
             cols = max(len(r) for r in self.rows)
         zw = (vp.width() - 2 * MARGIN - GAP * (cols - 1)) / max(wpt, 1)
         if self.fit == "page":
@@ -1174,7 +1282,7 @@ class PdfView(QAbstractScrollArea):
         return None if avail is None else PEAK_SHARE * avail
 
     def _draw_need(self, i, z, dpr):
-        w, h = self.sizes[i]
+        w, h = self.dsizes[i]
         return w * z * dpr * h * z * dpr * 3 * PEAK_FACTOR
 
     def _fits(self, i, z, dpr):
@@ -1190,7 +1298,7 @@ class PdfView(QAbstractScrollArea):
             if need > budget:                      # not enough free memory for a sharp page: draw it smaller
                 ze, soft = z * math.sqrt(budget / need) * 0.95, True
         try:
-            if soft and ze * dpr * min(self.sizes[i]) < 16:
+            if soft and ze * dpr * min(self.dsizes[i]) < 16:
                 raise MemoryError("no memory")
             pix = self.doc[i].get_pixmap(matrix=pymupdf.Matrix(ze * dpr, ze * dpr), alpha=False)
             img = self._qimage(pix)
@@ -1231,7 +1339,7 @@ class PdfView(QAbstractScrollArea):
         """Bytes of one rendered page at the current zoom (average of the visible pages)."""
         vis = self._visible_pages() or [0]
         z, dpr = self.zoom, self.devicePixelRatioF()
-        tot = sum(self.sizes[i][0] * z * dpr * self.sizes[i][1] * z * dpr * 4 for i in vis if i < len(self.sizes))
+        tot = sum(self.dsizes[i][0] * z * dpr * self.dsizes[i][1] * z * dpr * 4 for i in vis if i < len(self.sizes))
         return max(1.0, tot / len(vis))
 
     def _cache_bytes(self):
@@ -1288,7 +1396,7 @@ class PdfView(QAbstractScrollArea):
         dpr, z = self.devicePixelRatioF(), self.zoom
         vh, vs = self.viewport().height(), self.verticalScrollBar().value()
         vis = self._visible_pages()
-        vis.sort(key=lambda i: abs(self.page_pos[i][1] - vs + self.sizes[i][1] * z / 2 - vh / 2))
+        vis.sort(key=lambda i: abs(self.page_pos[i][1] - vs + self.dsizes[i][1] * z / 2 - vh / 2))
         cands = list(vis)
         vis_set = set(vis)
         if not scrolling and vis:                         # idle: also prepare the pages around, nearest first
@@ -1296,7 +1404,7 @@ class PdfView(QAbstractScrollArea):
             for d in range(1, self._prefetch_half() + 1):
                 cands += [i for i in (hi + d, lo - d) if 0 <= i < len(self.sizes)]
         for i in cands:
-            if self.sizes[i][0] * z * dpr * self.sizes[i][1] * z * dpr > FULL_RENDER_LIMIT:
+            if self.dsizes[i][0] * z * dpr * self.dsizes[i][1] * z * dpr > FULL_RENDER_LIMIT:
                 continue
             key = (i, round(z, 4), dpr)
             if key in self.cache and key not in self._soft:
@@ -1378,7 +1486,7 @@ class PdfView(QAbstractScrollArea):
         w = self.words_cache.get(i)
         if w is None:
             try:
-                w = list(self.doc[i].get_text("words")) + self._tb_words(i)
+                w = list(native_words(self.doc[i])) + self._tb_words(i)
             except Exception:
                 w = []
             self.words_cache[i] = w
@@ -1547,14 +1655,15 @@ class PdfView(QAbstractScrollArea):
     def _vp_to_pt(self, i, pos):
         px, py = self.page_pos[i]
         z = self.zoom
-        return ((pos.x() - self._x_off() - px + self.horizontalScrollBar().value()) / z,
-                (pos.y() - py + self.verticalScrollBar().value()) / z)
+        return self._d2n(i, (pos.x() - self._x_off() - px + self.horizontalScrollBar().value()) / z,
+                         (pos.y() - py + self.verticalScrollBar().value()) / z)
 
     def _rect_vp(self, i, r):
         px, py = self.page_pos[i]
         z = self.zoom
         ox = self._x_off() - self.horizontalScrollBar().value()
         oy = -self.verticalScrollBar().value()
+        r = self._n2d_rect(i, r)
         return QRectF(ox + px + r.x0 * z, oy + py + r.y0 * z, r.width * z, r.height * z)
 
     @staticmethod
@@ -1636,17 +1745,20 @@ class PdfView(QAbstractScrollArea):
     def _drag_rect(self, pos):
         d = self._rect_drag
         i = d["page"]
-        x, y = self._vp_to_pt(i, pos)
-        W, H = self.sizes[i]
+        px, py = self.page_pos[i]
+        x = (self.horizontalScrollBar().value() + pos.x() - self._x_off() - px) / self.zoom   # as the page is shown
+        y = (self.verticalScrollBar().value() + pos.y() - py) / self.zoom
+        W, H = self.dsizes[i]
         x, y = min(max(x, 0.0), W), min(max(y, 0.0), H)
         kind = d["kind"]
         if kind in ("new", "newtext"):
-            x0, y0 = d["p0"]
-            d["rect"] = pymupdf.Rect(min(x0, x), min(y0, y), max(x0, x), max(y0, y))
+            x0, y0 = self._n2d(i, *d["p0"])
+            d["rect"] = self._d2n_rect(i, pymupdf.Rect(min(x0, x), min(y0, y), max(x0, x), max(y0, y)))
             return
-        o = d["orig"]
+        o = self._n2d_rect(i, d["orig"])
         if kind == "move":
-            dx, dy = x - d["p0"][0], y - d["p0"][1]
+            sx, sy = self._n2d(i, *d["p0"])
+            dx, dy = x - sx, y - sy
             dx = min(max(dx, -o.x0), W - o.x1)
             dy = min(max(dy, -o.y0), H - o.y1)
             r = pymupdf.Rect(o.x0 + dx, o.y0 + dy, o.x1 + dx, o.y1 + dy)
@@ -1662,7 +1774,7 @@ class PdfView(QAbstractScrollArea):
             if "s" in name:
                 y1 = y
             r = pymupdf.Rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
-        self.rect_sel["rect"] = r
+        self.rect_sel["rect"] = self._d2n_rect(i, r)
 
     def _finish_rect_drag(self):
         d, self._rect_drag = self._rect_drag, None
@@ -1722,6 +1834,18 @@ class PdfView(QAbstractScrollArea):
         return fs, c
 
     @staticmethod
+    def _tb_rot(annot):
+        """How the text of a box is turned on the page's own (unrotated) space: 0 / 90 / 180 / 270 clockwise."""
+        subj = annot.info.get("subject", "") or ""
+        if subj.startswith("SuReader-tb:"):
+            try:
+                r = int(json.loads(subj[len("SuReader-tb:"):]).get("rot", 0)) % 360
+                return r if r in (0, 90, 180, 270) else 0
+            except Exception:
+                pass
+        return 0
+
+    @staticmethod
     def _wrap_latin(text, short, fs, width):
         lines = []
         for para in text.split("\n"):
@@ -1750,7 +1874,7 @@ class PdfView(QAbstractScrollArea):
             pymupdf.JM_have_operation = lambda pdf: 1
         return orig
 
-    def _set_text_appearance(self, annot, lines, basefont, fs, leading, col, w_pt, h_pt):
+    def _set_text_appearance(self, annot, lines, basefont, fs, leading, col, w_pt, h_pt, rho=0):
         """Appearance stream with REAL text (Helvetica) in exact CMYK inks."""
         doc = self.doc
         orig = self._new_objects()
@@ -1762,15 +1886,15 @@ class PdfView(QAbstractScrollArea):
             body = b"".join(b"(" + ln.encode("latin-1", "replace").replace(b"\\", b"\\\\").replace(b"(", b"\\(")
                             .replace(b")", b"\\)") + b") Tj T*\n" for ln in lines)
             xf = doc.get_new_xref()
-            doc.update_object(xf, "<</Type/XObject/Subtype/Form/BBox[0 0 %g %g]/Resources<</Font<</F1 %d 0 R>>>>>>"
-                                  % (w_pt, h_pt, xfont))
+            doc.update_object(xf, "<</Type/XObject/Subtype/Form/BBox[0 0 %g %g]/Matrix[%s]"
+                                  "/Resources<</Font<</F1 %d 0 R>>>>>>" % (w_pt, h_pt, TB_MATRIX[rho], xfont))
             doc.update_stream(xf, head.encode() + body + b"ET\n")
             doc.xref_set_key(annot.xref, "AP", "<</N %d 0 R>>" % xf)
         finally:
             if orig is not None:
                 pymupdf.JM_have_operation = orig
 
-    def _set_layered_appearance(self, annot, alpha, col, wpx, hpx, w_pt, h_pt):
+    def _set_layered_appearance(self, annot, alpha, col, wpx, hpx, w_pt, h_pt, rho=0):
         """Appearance stream for non-Latin text: a solid CMYK colour shown through a soft mask
         (the text as drawn by Qt): exact inks, smooth edges, transparent between the letters."""
         doc = self.doc
@@ -1785,8 +1909,8 @@ class PdfView(QAbstractScrollArea):
                                   "/BitsPerComponent 8/SMask %d 0 R>>" % xs)
             doc.update_stream(xi, bytes(int(round(v * 255 / 100.0)) for v in col))
             xf = doc.get_new_xref()
-            doc.update_object(xf, "<</Type/XObject/Subtype/Form/BBox[0 0 %g %g]/Resources<</XObject<</Im0 %d 0 R>>>>>>"
-                                  % (w_pt, h_pt, xi))
+            doc.update_object(xf, "<</Type/XObject/Subtype/Form/BBox[0 0 %g %g]/Matrix[%s]"
+                                  "/Resources<</XObject<</Im0 %d 0 R>>>>>>" % (w_pt, h_pt, TB_MATRIX[rho], xi))
             doc.update_stream(xf, ("q %g 0 0 %g 0 0 cm /Im0 Do Q\n" % (w_pt, h_pt)).encode())
             doc.xref_set_key(annot.xref, "AP", "<</N %d 0 R>>" % xf)
         finally:
@@ -1835,13 +1959,17 @@ class PdfView(QAbstractScrollArea):
             raw = b"".join(raw[r * bpl:r * bpl + img.width() * 4] for r in range(img.height()))
         return raw[3::4], wpx, hpx, wpx / float(S), hpx / float(S)
 
-    def _make_textbox(self, page, x, y, text, fs, c):
+    def _make_textbox(self, page, x, y, text, fs, c, vis=0, center=False):
         """Create the annotation (call inside an op) and return it. The box is exactly as big as
-        its text: a long line without Enter = a long box, every Enter = one more line."""
-        W, H = self.sizes[page.number]
+        its text: a long line without Enter = a long box, every Enter = one more line.
+        x, y = top-left (or the centre) of the box AS SHOWN on the page; vis = how the box looks turned on
+        the screen (0 = upright). A turned page turns its boxes too, so the box is saved with the opposite turn."""
+        pno = page.number
+        W, H = self.dsizes[pno]
+        rho = (vis - self.rots[pno]) % 360
         fs = max(self.TB_MIN_FS, min(self.TB_MAX_FS, float(fs)))
         c = tuple(int(v) for v in c)
-        meta = "SuReader-tb:" + json.dumps({"v": 3, "fs": round(fs, 2), "c": list(c)}, separators=(",", ":"))
+        meta = "SuReader-tb:" + json.dumps({"v": 3, "fs": round(fs, 2), "c": list(c), "rot": rho}, separators=(",", ":"))
         rgb = cmyk_rgb(c)
         try:
             text.encode("latin-1")
@@ -1856,25 +1984,28 @@ class PdfView(QAbstractScrollArea):
         else:
             alpha, wpx, hpx, width, h = self._render_text_layer(text, fs)
         width = max(8.0, width)
-        if width <= W:                                     # keep the box on the page
-            x = max(0.0, min(x, W - width))
-        if h <= H:
-            y = max(0.0, min(y, H - h))
-        rect = pymupdf.Rect(x, y, x + width, y + h)
+        dw, dh = (width, h) if vis % 180 == 0 else (h, width)      # size as shown
+        if center:
+            x, y = x - dw / 2, y - dh / 2
+        if dw <= W:                                        # keep the box on the page
+            x = max(0.0, min(x, W - dw))
+        if dh <= H:
+            y = max(0.0, min(y, H - dh))
+        rect = self._d2n_rect(pno, pymupdf.Rect(x, y, x + dw, y + dh))
         a = page.add_freetext_annot(rect, text if latin else " ", fontsize=fs, fontname="helv",
                                     text_color=rgb, fill_color=None, align=0)
         if latin:
-            self._set_text_appearance(a, lines, "Helvetica", fs, leading, c, rect.width, rect.height)
+            self._set_text_appearance(a, lines, "Helvetica", fs, leading, c, width, h, rho)
         else:
-            self._set_layered_appearance(a, alpha, c, wpx, hpx, rect.width, rect.height)
+            self._set_layered_appearance(a, alpha, c, wpx, hpx, width, h, rho)
         a.set_info(content=text, subject=meta)
         return a
 
-    def add_textbox_at(self, i, x, y, text, fs, c):
+    def add_textbox_at(self, i, x, y, text, fs, c, vis=0, center=False):
         if not self._need_pdf():
             return None
         with self.op("Text box"):
-            xref = self._make_textbox(self.doc[i], x, y, text, fs, c).xref
+            xref = self._make_textbox(self.doc[i], x, y, text, fs, c, vis, center).xref
         self._touch([i])
         return xref
 
@@ -1917,22 +2048,25 @@ class PdfView(QAbstractScrollArea):
                 a.set_opacity(opacity)
             a.update()
 
-    def rebuild_textbox(self, i, xref, name, text=None, fs=None, c=None, x=None, y=None):
+    def rebuild_textbox(self, i, xref, name, text=None, fs=None, c=None, x=None, y=None, vis=None, center=False):
         """Delete the box and make it again with changed properties (one undo step) -> new xref.
         Highlights / underlines on its text move (and scale) with it, as long as its text is the same."""
         page = self.doc[i]
         old = page.load_annot(xref)
         r = pymupdf.Rect(old.rect)
         fs0, c0 = self._tb_meta(old)
+        vis0 = (self._tb_rot(old) + self.rots[i]) % 360
         text0 = old.info.get("content", "") or ""
         old = None
-        same = text is None or text.rstrip() == text0.rstrip()
+        same = (text is None or text.rstrip() == text0.rstrip()) and (vis is None or vis == vis0)
         marks = self._tb_marks_in(page, r) if same else []
+        if x is None:                                      # stay where it is (as shown)
+            d = self._n2d_rect(i, r)
+            x, y, center = (d.x0 + d.x1) / 2, (d.y0 + d.y1) / 2, True
         with self.op(name):
             page.delete_annot(page.load_annot(xref))
-            a = self._make_textbox(page, r.x0 if x is None else x, r.y0 if y is None else y,
-                                   text0 if text is None else text, fs0 if fs is None else fs,
-                                   c0 if c is None else c)
+            a = self._make_textbox(page, x, y, text0 if text is None else text, fs0 if fs is None else fs,
+                                   c0 if c is None else c, vis0 if vis is None else vis, center)
             new = a.xref
             nr = pymupdf.Rect(a.rect)
             a = None
@@ -1989,22 +2123,48 @@ class PdfView(QAbstractScrollArea):
         return (i, best[1]) if best else None
 
     def _page_to_view(self, i, x, y):
+        x, y = self._n2d(i, x, y)
         px, py = self.page_pos[i]
         return (self._x_off() + px - self.horizontalScrollBar().value() + x * self.zoom,
                 py - self.verticalScrollBar().value() + y * self.zoom)
 
     def _view_to_page(self, i, pos):
         px, py = self.page_pos[i]
+        return self._d2n(i, (self.horizontalScrollBar().value() + pos.x() - self._x_off() - px) / self.zoom,
+                         (self.verticalScrollBar().value() + pos.y() - py) / self.zoom)
+
+    def _rect_view(self, i, r):
+        d = self._n2d_rect(i, r)
+        px, py = self.page_pos[i]
+        x0 = self._x_off() + px - self.horizontalScrollBar().value() + d.x0 * self.zoom
+        y0 = py - self.verticalScrollBar().value() + d.y0 * self.zoom
+        return QRectF(x0, y0, d.width * self.zoom, d.height * self.zoom)
+
+    def _dq(self, i, r, x, y):
+        """Rectangle of the page's own space -> QRectF on the screen (page top-left at x, y)."""
+        d, z = self._n2d_rect(i, r), self.zoom
+        return QRectF(x + d.x0 * z, y + d.y0 * z, d.width * z, d.height * z)
+
+    def _dview(self, i, X, Y):
+        """Point of the page as it is shown (points) -> viewport."""
+        px, py = self.page_pos[i]
+        return (self._x_off() + px - self.horizontalScrollBar().value() + X * self.zoom,
+                py - self.verticalScrollBar().value() + Y * self.zoom)
+
+    def _vdisp(self, i, pos):
+        """Viewport point -> point of the page as it is shown (points)."""
+        px, py = self.page_pos[i]
         return ((self.horizontalScrollBar().value() + pos.x() - self._x_off() - px) / self.zoom,
                 (self.verticalScrollBar().value() + pos.y() - py) / self.zoom)
 
-    def _rect_view(self, i, r):
-        x0, y0 = self._page_to_view(i, r.x0, r.y0)
-        return QRectF(x0, y0, r.width * self.zoom, r.height * self.zoom)
+    def _dp(self, i, pt, x, y):
+        X, Y = self._n2d(i, pt[0], pt[1])
+        return QPointF(x + X * self.zoom, y + Y * self.zoom)
 
     # ------------------------------------------------ text of text boxes = selectable page text
-    def _tb_layout_words(self, text, fs, rect, block):
-        """Word rectangles of one text box (page points), like the words of the page text."""
+    def _tb_layout_words(self, text, fs, rect, block, rho=0):
+        """Word rectangles of one text box (page points), like the words of the page text.
+        rho = how the box is turned (0 / 90 / 180 / 270 clockwise); rect = the box on the page."""
         try:
             text.encode("latin-1")
             latin = True
@@ -2023,13 +2183,23 @@ class PdfView(QAbstractScrollArea):
             def width(s):
                 return adv(s) / S
         lead = fs * 1.2
+
+        def place(u, v):                                   # point of the upright text -> point on the page
+            if rho == 90:
+                return rect.x1 - v, rect.y0 + u
+            if rho == 180:
+                return rect.x1 - u, rect.y1 - v
+            if rho == 270:
+                return rect.x0 + v, rect.y1 - u
+            return rect.x0 + u, rect.y0 + v
         out = []
         for ln, line in enumerate(text.split("\n")):
-            y0 = rect.y0 + 3 + ln * lead
+            v0 = 3 + ln * lead
             for wn, m in enumerate(re.finditer(r"\S+", line)):
-                x0 = rect.x0 + 3 + width(line[:m.start()])
-                x1 = rect.x0 + 3 + width(line[:m.end()])
-                out.append((x0, y0, x1, y0 + lead, m.group(), block, ln, wn))
+                u0 = 3 + width(line[:m.start()])
+                u1 = 3 + width(line[:m.end()])
+                (ax, ay), (bx, by) = place(u0, v0), place(u1, v0 + lead)
+                out.append((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by), m.group(), block, ln, wn))
         return out
 
     def _tb_words(self, i):
@@ -2039,7 +2209,7 @@ class PdfView(QAbstractScrollArea):
             return out
         try:
             page = self.doc[i]
-            page_words = page.get_text("words")
+            page_words = native_words(page)
             n = 0
             for a in page.annots():
                 if a.type[1] != "FreeText":
@@ -2047,7 +2217,7 @@ class PdfView(QAbstractScrollArea):
                 text = a.info.get("content", "") or ""
                 if text.strip():
                     r = pymupdf.Rect(a.rect)
-                    mine = self._tb_layout_words(text, fs=self._tb_meta(a)[0], rect=r, block=10000 + n)
+                    mine = self._tb_layout_words(text, fs=self._tb_meta(a)[0], rect=r, block=10000 + n, rho=self._tb_rot(a))
                     inside = sum(1 for w in page_words
                                  if r.x0 - 1 <= (w[0] + w[2]) / 2 <= r.x1 + 1 and r.y0 - 1 <= (w[1] + w[3]) / 2 <= r.y1 + 1)
                     if inside < max(1, len(mine) // 2):        # (some PyMuPDF versions list the box text already)
@@ -2063,7 +2233,7 @@ class PdfView(QAbstractScrollArea):
 
     def _tb_inner_rect(self):
         st = self._tb_edit
-        x, y = self._page_to_view(st["page"], st["x"], st["y"])
+        x, y = self._dview(st["page"], st["x"], st["y"])
         return QRectF(x, y, st["w"] * self.zoom, st["h"] * self.zoom)
 
     def _tb_frame_rect(self):
@@ -2112,7 +2282,7 @@ class PdfView(QAbstractScrollArea):
         if d is None or st is None:
             return
         i = st["page"]
-        W, H = self.sizes[i]
+        W, H = self.dsizes[i]
         z = self.zoom
         if d["mode"] == "move":
             x = d["x0"] + (pos.x() - d["start"].x()) / z
@@ -2126,7 +2296,7 @@ class PdfView(QAbstractScrollArea):
             ay = y0 + h0 if "n" in corner else y0
             cx = x0 if "w" in corner else x0 + w0
             cy = y0 if "n" in corner else y0 + h0
-            mx, my = self._view_to_page(i, pos)
+            mx, my = self._vdisp(i, pos)
             vx, vy = cx - ax, cy - ay
             s = ((mx - ax) * vx + (my - ay) * vy) / max(1e-6, vx * vx + vy * vy)
             lo, hi = self.TB_MIN_FS / d["fs0"], self.TB_MAX_FS / d["fs0"]
@@ -2208,6 +2378,7 @@ class PdfView(QAbstractScrollArea):
             pill = TbPill(self.viewport())
             pill.color_clicked.connect(self._pill_color)
             pill.delete_clicked.connect(self._pill_delete)
+            pill.rotate_clicked.connect(self._pill_rotate)
             pill.grabbed.connect(self._pill_grabbed)
             self._tb_pill = pill
         return self._tb_pill
@@ -2282,7 +2453,7 @@ class PdfView(QAbstractScrollArea):
             self._tb_fix_lines()
         wpx, hpx = self._tb_content_px()
         st["w"], st["h"] = wpx / z, hpx / z
-        x, y = self._page_to_view(st["page"], st["x"], st["y"])
+        x, y = self._dview(st["page"], st["x"], st["y"])
         geo = (int(round(x)), int(round(y)), wpx, hpx)
         g = ed.geometry()
         if (g.x(), g.y(), g.width(), g.height()) != geo:
@@ -2322,11 +2493,14 @@ class PdfView(QAbstractScrollArea):
             % tuple(int(v * 255) for v in rgb))
 
     def begin_tb_edit(self, i, xref=None, x=0.0, y=0.0):
-        """Type in a text box on the page: a new one (xref None) or an existing one (double click)."""
+        """Type in a text box on the page: a new one (xref None; x, y = where, in the page's own space) or an
+        existing one (double click). The typing box is always upright on the screen; a box that is turned
+        is turned again when the typing ends."""
         if self.doc is None or not self._need_pdf():
             return
         self._tb_end_edit(True)
-        fs, c, text = self.tb_defaults["fs"], tuple(self.tb_defaults["c"]), ""
+        fs, c, text, vis = self.tb_defaults["fs"], tuple(self.tb_defaults["c"]), "", 0
+        centre = None
         if xref is not None:
             page = self.doc[i]
             a = page.load_annot(xref)
@@ -2335,11 +2509,17 @@ class PdfView(QAbstractScrollArea):
             r = pymupdf.Rect(a.rect)
             fs, c = self._tb_meta(a)
             text = a.info.get("content", "") or ""
-            x, y = r.x0, r.y0
+            vis = (self._tb_rot(a) + self.rots[i]) % 360
             a = page = None
-            self._tb_make_clean(i, r)
+            d = self._n2d_rect(i, r)                       # where the box is on the screen
+            x, y = d.x0, d.y0
+            if vis:
+                centre = ((d.x0 + d.x1) / 2, (d.y0 + d.y1) / 2)
+            self._tb_make_clean(i, d)
+        else:
+            x, y = self._n2d(i, x, y)
         self._tb_edit = {"page": i, "xref": xref, "x": x, "y": y, "w": 24.0, "h": fs * 1.2 + 6, "fs": fs, "c": c,
-                         "orig": (text.rstrip(), fs, tuple(c), x, y)}
+                         "vis": vis, "orig": None}
         ed = TbEditor(self.viewport())
         ed.setFont(self._tb_font())
         ed.setPlainText(text)
@@ -2347,6 +2527,11 @@ class PdfView(QAbstractScrollArea):
         self._tb_set_color(c)
         ed.finished.connect(lambda: self._tb_end_edit(True))
         self._place_tb_ui()
+        if centre is not None:                             # an upright typing box where the turned box was
+            st = self._tb_edit
+            st["x"], st["y"] = centre[0] - st["w"] / 2, centre[1] - st["h"] / 2
+            self._place_tb_ui()
+        self._tb_edit["orig"] = (text.rstrip(), fs, tuple(c), self._tb_edit["x"], self._tb_edit["y"], vis)
         ed.textChanged.connect(self._tb_text_changed)
         ed.show()
         ed.setFocus()
@@ -2364,16 +2549,19 @@ class PdfView(QAbstractScrollArea):
         ed._closing = True
         ed.hide()
         ed.deleteLater()
-        i, xref = st["page"], st["xref"]
+        i, xref, vis = st["page"], st["xref"], st.get("vis", 0)
+        # a turned box keeps its centre; an upright one its top-left corner
+        ax, ay = (st["x"] + st["w"] / 2, st["y"] + st["h"] / 2) if vis else (st["x"], st["y"])
         if commit:
             if text.strip():
                 if xref is None:
-                    self.add_textbox_at(i, st["x"], st["y"], text, st["fs"], st["c"])
+                    self.add_textbox_at(i, ax, ay, text, st["fs"], st["c"], vis, bool(vis))
                     if self.on_tb_defaults is not None:
                         self.on_tb_defaults(st["c"], st["fs"])
-                elif (text, st["fs"], tuple(st["c"]), st["x"], st["y"]) != st["orig"]:
-                    self.rebuild_textbox(i, xref, "Edit text box", text=text, fs=st["fs"], c=st["c"],
-                                         x=st["x"], y=st["y"])
+                elif (text, st["fs"], tuple(st["c"]), st["x"], st["y"], vis) != st["orig"]:
+                    only_turn = (text, st["fs"], tuple(st["c"]), st["x"], st["y"]) == st["orig"][:5]
+                    self.rebuild_textbox(i, xref, "Turn text box" if only_turn else "Edit text box", text=text,
+                                         fs=st["fs"], c=st["c"], x=ax, y=ay, vis=vis, center=bool(vis))
                     if self.on_tb_defaults is not None:
                         self.on_tb_defaults(st["c"], st["fs"])
             elif xref is not None:                         # all text deleted: the box goes (as in Firefox)
@@ -2381,6 +2569,14 @@ class PdfView(QAbstractScrollArea):
         self._place_tb_ui()
         self.viewport().update()
         self.setFocus()
+
+    def _pill_rotate(self, delta):
+        """The turn buttons of the bar: turn the box 90 degrees and finish typing (the box shows how it is turned)."""
+        st = self._tb_edit
+        if st is None:
+            return
+        st["vis"] = (st.get("vis", 0) + delta) % 360
+        self._tb_end_edit(True)
 
     def _pill_color(self):
         st, ed = self._tb_edit, self._tb_editor
@@ -2604,7 +2800,8 @@ class PdfView(QAbstractScrollArea):
         if y is None:
             self.goto_page(page)
         else:
-            top = self.page_pos[page][1] + max(0.0, y) * self.zoom
+            yd = self._n2d(page, 0.0, max(0.0, y))[1] if self.rots[page] in (0, 180) else 0.0
+            top = self.page_pos[page][1] + yd * self.zoom
             self.verticalScrollBar().setValue(int(top - 40))
 
     def nav_back(self):
@@ -2679,7 +2876,7 @@ class PdfView(QAbstractScrollArea):
             i = self._s_page
             self._s_page += 1
             try:
-                rects = self.doc[i].search_for(self.search_text)
+                rects = native_search(self.doc[i], self.search_text)
             except Exception:
                 rects = []
             for r in rects:
@@ -2713,6 +2910,7 @@ class PdfView(QAbstractScrollArea):
 
     def _show_hit(self):
         page, r = self.hits[self.hit_idx]
+        r = self._n2d_rect(page, r)
         z = self.zoom
         x0, y0 = self.page_pos[page]
         vs, hs = self.verticalScrollBar(), self.horizontalScrollBar()
@@ -2779,12 +2977,10 @@ class PdfView(QAbstractScrollArea):
     def _paint_overlays(self, p, i, x, y):
         z = self.zoom
         for r in self.sel_rects(i):
-            p.fillRect(QRectF(x + r.x0 * z, y + r.y0 * z, r.width * z, r.height * z),
-                       QColor(40, 110, 255, 90))
+            p.fillRect(self._dq(i, r, x, y), QColor(40, 110, 255, 90))
         for k, r in self.hit_map.get(i, ()):
             cur = k == self.hit_idx
-            p.fillRect(QRectF(x + r.x0 * z, y + r.y0 * z, r.width * z, r.height * z),
-                       QColor(255, 140, 0, 150) if cur else QColor(255, 235, 0, 110))
+            p.fillRect(self._dq(i, r, x, y), QColor(255, 140, 0, 150) if cur else QColor(255, 235, 0, 110))
         d, rs = self._rect_drag, self.rect_sel
         rect, live = None, False
         if d is not None and d["kind"] in ("new", "newtext") and d["page"] == i:
@@ -2792,7 +2988,7 @@ class PdfView(QAbstractScrollArea):
         elif rs is not None and rs["page"] == i:
             rect, live = rs["rect"], True
         if rect is not None and rect.width > 0 and rect.height > 0:
-            qr = QRectF(x + rect.x0 * z, y + rect.y0 * z, rect.width * z, rect.height * z)
+            qr = self._dq(i, rect, x, y)
             p.save()
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.setBrush(qcolor(cmyk_rgb(self.colors["highlight"]), 70) if self.tool == "highlight" else Qt.BrushStyle.NoBrush)
@@ -2815,7 +3011,7 @@ class PdfView(QAbstractScrollArea):
             p.setPen(QPen(qcolor(cmyk_rgb(self.colors["pen"])), max(1.0, 1.8 * z)))
             pts = self._stroke
             for a, b in zip(pts, pts[1:]):
-                p.drawLine(QPointF(x + a[0] * z, y + a[1] * z), QPointF(x + b[0] * z, y + b[1] * z))
+                p.drawLine(self._dp(i, a, x, y), self._dp(i, b, x, y))
 
     def paintEvent(self, ev):
         p = QPainter(self.viewport())
@@ -2840,7 +3036,7 @@ class PdfView(QAbstractScrollArea):
                     continue
                 px, py = self.page_pos[i]
                 x, y = xo + px - hs, py - vs
-                self._paint_page(p, i, x, y, self.sizes[i][0] * z, self.sizes[i][1] * z)
+                self._paint_page(p, i, x, y, self.dsizes[i][0] * z, self.dsizes[i][1] * z)
                 self._paint_overlays(p, i, x, y)
                 self._paint_tb(p, i, x, y)
         self._place_tb_ui()
@@ -3295,6 +3491,14 @@ class ThumbView(QAbstractScrollArea):
         self.viewport().update()
         self._sched()
 
+    def set_aspect(self, i, a):
+        a = min(2.5, max(0.4, a))
+        if 0 <= i < len(self.aspects) and abs(self.aspects[i] - a) > 1e-6:
+            self.aspects[i] = a
+            self._relayout()
+            self._update_range()
+            self.viewport().update()
+
     def _update_range(self):
         vh = self.viewport().height()
         vs = self.verticalScrollBar()
@@ -3516,7 +3720,7 @@ class Sidebar(QObject):
         else:
             self.tree.expandToDepth(0)
         self.thumbs.set_count(v.page_count, self._thumb_pix,
-                              [h / max(1.0, w) for (w, h) in v.sizes])
+                              [h / max(1.0, w) for (w, h) in v.dsizes])
         self._refresh_marks()
         self.select_page(v.current_page())
 
@@ -3551,6 +3755,10 @@ class Sidebar(QObject):
         return pm
 
     def refresh_thumb(self, i):
+        v = self.view
+        if v is not None and i < len(v.dsizes):
+            w, h = v.dsizes[i]
+            self.thumbs.set_aspect(i, h / max(1.0, w))
         self.thumbs.invalidate(i)
         self._mark_icons.pop(i, None)
         for r in range(self.marks.count()):               # bookmark thumbnails follow annotation changes
@@ -4270,6 +4478,239 @@ class CmykPicker(QDialog):
         self.preview.setPixmap(swatch_pixmap(self.value, 54, 26))
 
 
+# Appearance streams turn inside their rectangle with /Matrix (PDF coordinates, y up): clockwise 0 / 90 / 180 / 270.
+TB_MATRIX = {0: "1 0 0 1 0 0", 90: "0 -1 1 0 0 0", 180: "-1 0 0 -1 0 0", 270: "0 1 -1 0 0 0"}
+
+
+def native_words(page):
+    """Words of a page in unrotated page points (the space annotations use), also for a rotated page."""
+    if page.rotation == 0:
+        return page.get_text("words")
+    tp = pymupdf.TextPage(page._get_textpage(None, flags=pymupdf.TEXTFLAGS_WORDS, matrix=page.derotation_matrix))
+    return tp.extractWORDS()
+
+
+def native_search(page, text):
+    """Hits of `text` as unrotated page rectangles, also for a rotated page."""
+    if page.rotation == 0:
+        return page.search_for(text)
+    tp = pymupdf.TextPage(page._get_textpage(None, flags=pymupdf.TEXTFLAGS_SEARCH, matrix=page.derotation_matrix))
+    return [q.rect for q in tp.search(text)]
+
+
+class _TabRow(QWidget):
+    """One line of the Tabs list: a close button on the left, then the tab's number and name."""
+
+    def __init__(self, popup, index, text, tip, width, current):
+        super().__init__()
+        self.setObjectName("tabrow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setProperty("cur", bool(current))
+        self.setToolTip(tip)
+        self._popup, self._index = popup, index
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 1, 6, 1)
+        lay.setSpacing(6)
+        x = QToolButton()
+        x.setObjectName("tabx")
+        x.setText("\u2715")
+        x.setAutoRaise(True)
+        x.setFixedSize(20, 20)
+        x.setCursor(Qt.CursorShape.ArrowCursor)
+        x.setToolTip("Close this tab")
+        x.clicked.connect(lambda checked=False: popup.close_index(index))
+        lbl = QLabel()
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        f = lbl.font()
+        f.setBold(bool(current))
+        lbl.setFont(f)
+        lbl.setText(QFontMetrics(f).elidedText("%d  %s" % (index + 1, text), Qt.TextElideMode.ElideMiddle,
+                                               max(60, width - 44)))
+        lay.addWidget(x)
+        lay.addWidget(lbl, 1)
+        self._kids = (x, lbl)
+        self.setFixedSize(width, 24)
+
+    def _hot(self, on):
+        self.setProperty("hot", bool(on))
+        for w in (self,) + self._kids:
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+    def enterEvent(self, ev):
+        self._hot(True)
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hot(False)
+        super().leaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._popup.pick(self._index)
+        else:
+            super().mousePressEvent(ev)
+
+
+class TabsPopup(QFrame):
+    """The 'Tabs' list: 60 tabs per page in three columns, a close button on every line, and a strip
+    at the bottom - Previous page / Close all / Next page and 'page n/N'. The mouse wheel turns pages."""
+    COLS, PER_COL = 3, 20
+    PER_PAGE = COLS * PER_COL
+
+    def __init__(self, win):
+        super().__init__(win, Qt.WindowType.Popup)
+        self.win = win
+        self.page = 0
+        self._wheel = 0
+        self._anchor = None
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setAutoFillBackground(True)
+        self.setStyleSheet(
+            "#tabrow[cur=\"true\"] { background: rgba(127,127,127,50); }"
+            "#tabrow[hot=\"true\"] { background: palette(highlight); }"
+            "#tabrow[hot=\"true\"] QLabel { color: palette(highlighted-text); }"
+            "#tabrow[hot=\"true\"] #tabx { color: palette(highlighted-text); }"
+            "#tabx { border: none; border-radius: 3px; }"
+            "#tabx:hover { background: #d9534f; color: white; }"
+            "QPushButton { border: none; padding: 5px 12px; border-radius: 3px; }"
+            "QPushButton:hover:enabled { background: rgba(127,127,127,70); }"
+            "QPushButton:disabled { color: palette(mid); }"
+            "#closeall { color: #d9534f; }")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(4)
+        self.host = QWidget()
+        self.grid = QGridLayout(self.host)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(0)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        outer.addWidget(self.host)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        outer.addWidget(line)
+        foot = QHBoxLayout()
+        foot.setContentsMargins(4, 0, 4, 0)
+        self.prev_btn = QPushButton("\u2190  Previous page")
+        self.all_btn = QPushButton("\u2715  Close all")
+        self.all_btn.setObjectName("closeall")
+        self.next_btn = QPushButton("Next page  \u2192")
+        self.page_lbl = QLabel()
+        for b in (self.prev_btn, self.all_btn, self.next_btn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.prev_btn.clicked.connect(lambda checked=False: self.turn(-1))
+        self.next_btn.clicked.connect(lambda checked=False: self.turn(1))
+        self.all_btn.clicked.connect(lambda checked=False: self.close_all())
+        foot.addWidget(self.prev_btn)
+        foot.addStretch(1)
+        foot.addWidget(self.all_btn)
+        foot.addStretch(1)
+        foot.addWidget(self.next_btn)
+        foot.addStretch(2)
+        foot.addWidget(self.page_lbl)
+        outer.addLayout(foot)
+
+    def _screen_geo(self, widget):
+        try:
+            return widget.screen().availableGeometry()
+        except Exception:
+            return QApplication.primaryScreen().availableGeometry()
+
+    def open_at(self, button):
+        n = self.win.tabs.count()
+        self.page = max(0, self.win.tabs.currentIndex()) // self.PER_PAGE
+        self._button = button
+        self._rebuild()
+        self._place()
+        self.show()
+
+    def _place(self):
+        self.adjustSize()
+        b = self._button
+        geo = self._screen_geo(b)
+        g = b.mapToGlobal(QPoint(b.width(), b.height()))
+        x = max(geo.left(), min(g.x() - self.width(), geo.right() - self.width()))
+        y = max(geo.top(), min(g.y(), geo.bottom() - self.height()))
+        self.move(x, y)
+
+    def _rebuild(self):
+        tabs = self.win.tabs
+        n = tabs.count()
+        pages = max(1, -(-n // self.PER_PAGE))
+        self.page = max(0, min(self.page, pages - 1))
+        while self.grid.count():
+            it = self.grid.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        geo = self._screen_geo(self._button)
+        colw = max(220, min(380, (geo.width() - 80) // self.COLS))
+        start = self.page * self.PER_PAGE
+        end = min(n, start + self.PER_PAGE)
+        cur = tabs.currentIndex()
+        cols = max(1, min(self.COLS, -(-(end - start) // self.PER_COL)))
+        for k, i in enumerate(range(start, end)):
+            col, row = divmod(k, self.PER_COL)
+            w = tabs.widget(i)
+            tip = (getattr(w, "path", None) or "") if w is not None else ""
+            self.grid.addWidget(_TabRow(self, i, tabs.tabText(i), tip, colw, i == cur), row, col)
+        for c in range(self.COLS):
+            self.grid.setColumnMinimumWidth(c, colw if c < cols else 0)
+        self.host.setMinimumWidth(max(colw * cols, 520))
+        self.prev_btn.setEnabled(self.page > 0)
+        self.next_btn.setEnabled(self.page < pages - 1)
+        self.page_lbl.setText("page %d/%d" % (self.page + 1, pages))
+
+    def turn(self, d):
+        pages = max(1, -(-self.win.tabs.count() // self.PER_PAGE))
+        new = max(0, min(pages - 1, self.page + d))
+        if new != self.page:
+            self.page = new
+            self._rebuild()
+            self._place()
+
+    def wheelEvent(self, ev):
+        self._wheel += ev.angleDelta().y()
+        while abs(self._wheel) >= 120:            # one notch of the wheel = one page
+            self.turn(-1 if self._wheel > 0 else 1)
+            self._wheel += -120 if self._wheel > 0 else 120
+        ev.accept()
+
+    def pick(self, i):
+        self.hide()
+        self.win.tabs.setCurrentIndex(i)
+
+    def close_index(self, i):
+        self.win.close_tab(i)
+        self._refresh()                            # the list stays open and shows what is left
+        QTimer.singleShot(0, self._refresh_if_hidden)   # closing the open tab moves the focus and can hide it
+
+    def _refresh(self):
+        self._rebuild()
+        self._place()
+        self.show()
+
+    def _refresh_if_hidden(self):
+        if not self.isVisible() and self.win.tabs.count():
+            self._refresh()
+
+    def close_all(self):
+        n = self.win.tabs.count()
+        self.hide()
+        ans = QMessageBox.question(
+            self.win, "Close all tabs",
+            "Close all %d tabs?\n\nA document with unsaved changes will ask you first." % n,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if ans == QMessageBox.StandardButton.Yes:
+            self.win.close_all_tabs()
+
+
 class MainWindow(QMainWindow):
     instances = []                 # every open window (window mode opens each PDF in its own)
     _orig_style = None             # the desktop's own style / palette, kept for leaving dark mode
@@ -4369,6 +4810,8 @@ class MainWindow(QMainWindow):
         self.a_100 = self._act("Actual size", ["Ctrl+1"], lambda: v().actual_size())
         self.a_zi = self._act("Zoom in", ["Ctrl+=", "Ctrl++"], lambda: v().zoom_by(1.2))
         self.a_zo = self._act("Zoom out", ["Ctrl+-"], lambda: v().zoom_by(1 / 1.2))
+        self.a_rotl = self._act("Rotate left", ["Ctrl+Shift+-"], lambda: self._rotate_current(-90))
+        self.a_rotr = self._act("Rotate right", ["Ctrl+Shift++", "Ctrl+Shift+="], lambda: self._rotate_current(90))
         self.a_fs = self._act("Fullscreen", ["F11"], lambda: self.toggle_fullscreen())
         self.panel_actions = {}
         for key, label, sc in (("outline", "Outline", "F6"), ("thumbs", "Thumbnails", "F7"),
@@ -4394,6 +4837,10 @@ class MainWindow(QMainWindow):
         self.a_zin.setToolTip("Zoom in")
         self.a_zout = self._act("\u2212", None, lambda: self.view().zoom_by(1 / 1.25))
         self.a_zout.setToolTip("Zoom out")
+        self.a_rotl_btn = self._act("\u21ba", None, lambda: self._rotate_current(-90))     # anticlockwise arrow
+        self.a_rotl_btn.setToolTip("Rotate this page left (Ctrl+Shift+\u2212)")
+        self.a_rotr_btn = self._act("\u21bb", None, lambda: self._rotate_current(90))      # clockwise arrow
+        self.a_rotr_btn.setToolTip("Rotate this page right (Ctrl+Shift++)")
         self.a_undo = self._act("Undo", ["Ctrl+Z"], lambda: self._undo_redo(-1))
         self.a_redo = self._act("Redo", ["Ctrl+Y", "Ctrl+Shift+Z"], lambda: self._undo_redo(1))
         self.a_undo.setEnabled(False)
@@ -4484,7 +4931,7 @@ class MainWindow(QMainWindow):
         for a in self.mode_actions.values():
             m.addAction(a)
         m.addSeparator()
-        for a in (self.a_w, self.a_p, self.a_100, self.a_zi, self.a_zo, self.a_goto,
+        for a in (self.a_w, self.a_p, self.a_100, self.a_zi, self.a_zo, self.a_rotl, self.a_rotr, self.a_goto,
                   self.a_back, self.a_bookmark, self.a_fs):
             m.addAction(a)
         m.addSeparator()
@@ -4577,12 +5024,9 @@ class MainWindow(QMainWindow):
         self.toolbar.addWidget(spacer)                      # pushes the Tabs button to the right edge
         self.tabs_button = QToolButton()
         self.tabs_button.setText("Tabs \u2002\u25be")
-        self.tabs_button.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
         self.tabs_button.setToolTip("All open tabs")
-        self.tabs_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.tabs_menu = QMenu(self.tabs_button)
-        self.tabs_menu.aboutToShow.connect(self._fill_tabs_menu)
-        self.tabs_button.setMenu(self.tabs_menu)
+        self.tabs_popup = TabsPopup(self)
+        self.tabs_button.clicked.connect(lambda checked=False: self.tabs_popup.open_at(self.tabs_button))
         self.tabs_button_action = self.toolbar.addWidget(self.tabs_button)
         self.addToolBar(self.toolbar)
         self._build_findbar()
@@ -4620,6 +5064,8 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.zoom_combo)
         tb.addAction(self.a_zin)
         tb.addAction(self.a_zout)
+        tb.addAction(self.a_rotl_btn)
+        tb.addAction(self.a_rotr_btn)
 
     def _goto_page_box(self):
         v = self.view()
@@ -4651,7 +5097,8 @@ class MainWindow(QMainWindow):
         has = v is not None and v.doc is not None
         for w_ in (self.page_edit, self.zoom_combo):
             w_.setEnabled(has)
-        for a in (self.a_prevpage, self.a_nextpage, self.a_zin, self.a_zout, self.a_refresh):
+        for a in (self.a_prevpage, self.a_nextpage, self.a_zin, self.a_zout, self.a_rotl_btn, self.a_rotr_btn,
+                  self.a_refresh):
             a.setEnabled(has)
         if not has:
             self.page_edit.clear()
@@ -5138,6 +5585,11 @@ class MainWindow(QMainWindow):
                                     "Select (with the Select text tool) the part of the %s you want to remove, "
                                     "then use this command again." % MARKUP_LABELS[kind])
 
+    def _rotate_current(self, delta):
+        v = self.view()
+        if v is not None and v.doc is not None:
+            v.rotate_page(v.current_page(), delta)
+
     def _undo_redo(self, direction):
         v = self.view()
         if v is not None and v.doc is not None:
@@ -5398,9 +5850,9 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("Unsaved annotations")
-        box.setText("\u201c%s\u201d has annotations that are not saved yet." % os.path.basename(v.path or "document"))
+        box.setText("\u201c%s\u201d has changes that are not saved yet." % os.path.basename(v.path or "document"))
         box.setInformativeText("Replace the original file, or keep the original and save the "
-                               "annotated version under a new name?")
+                               "changed version under a new name?")
         b_rep = box.addButton("Replace original", QMessageBox.ButtonRole.AcceptRole)
         b_new = box.addButton("Save as new file\u2026", QMessageBox.ButtonRole.AcceptRole)
         b_dis = box.addButton("Discard changes", QMessageBox.ButtonRole.DestructiveRole)
@@ -5442,6 +5894,25 @@ class MainWindow(QMainWindow):
         v.deleteLater()
         if self.tabs.count() == 0:
             self.new_tab()
+
+    def close_all_tabs(self):
+        """Close every tab (a document with unsaved changes asks first; Cancel stops here)."""
+        self.tabs.blockSignals(True)               # no tab switching (and no side panel rebuild) in between
+        try:
+            while self.tabs.count():
+                v = self.tabs.widget(0)
+                if v is not None and not self._confirm(v):
+                    break
+                self._remember_pos(v)
+                self.tabs.removeTab(0)
+                if v is not None:
+                    v.deleteLater()
+        finally:
+            self.tabs.blockSignals(False)
+        if self.tabs.count() == 0:
+            self.new_tab()
+        else:
+            self._tab_changed(self.tabs.currentIndex())
 
     def _tab_changed(self, idx):
         _governor().poke()                 # the open tab gets the memory budget, the others give it up
@@ -5511,20 +5982,6 @@ class MainWindow(QMainWindow):
             "Documents (*.pdf *.epub *.xps *.cbz *.mobi *.fb2);;All files (*)")
         for p in paths:
             self.open_file(p)
-
-    def _fill_tabs_menu(self):
-        m = self.tabs_menu
-        m.clear()
-        cur = self.tabs.currentIndex()
-        for i in range(self.tabs.count()):
-            w = self.tabs.widget(i)
-            a = m.addAction("%d  %s" % (i + 1, self.tabs.tabText(i).replace("&", "&&")))
-            a.setCheckable(True)
-            a.setChecked(i == cur)
-            if w is not None and w.path:
-                a.setToolTip(w.path)
-                a.setStatusTip(w.path)
-            a.triggered.connect(lambda checked=False, i=i: self.tabs.setCurrentIndex(i))
 
     def _fill_recent(self):
         m = self.recent_menu

@@ -82,6 +82,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Build locally with `packaging/build_deb.
 - **Opening files:** SuReader runs once: a PDF opened from the file manager is added as a tab to the running window (a file that is already open just shows its tab). Every file opens at the page where you closed it. Books that are not there (e.g. an unmounted drive) stay on the start page with a grey title and show a "File not found" message when clicked.
 - **Mouse:** the right button drags the page with any tool selected; a plain right click opens the menu. The Find bar is a third ribbon under the tools.
 
+## Troubleshooting
+Slow start (about 25 s, now and then) on Linux Mint 20 with the gtk2 Qt theme: see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for a tentative workaround (`GIO_USE_VFS=local`).
+
 ## Not implemented yet
 Match-case search, clickable plain-text URLs, continuous/non-continuous toggle, Bengali (complex-script) text in FreeText annotations of other PDF editors.
 
