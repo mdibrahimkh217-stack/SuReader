@@ -115,7 +115,7 @@ def run_exec(obj, *a):
 
 
 APP_NAME = "SuReader"
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.2"
 APP_URL = "https://github.com/mdibrahimkh217-stack/SuReader"
 BASE = 96.0 / 72.0          # 100% zoom == 96 dpi, like SumatraPDF
 MIN_Z, MAX_Z = 0.05 * BASE, 64 * BASE
@@ -3080,17 +3080,36 @@ class PdfView(QAbstractScrollArea):
             hs.setValue(hs.value() - delta // 2)
             ev.accept()
             return
-        if (self.smooth_scroll and self.doc is not None and ev.pixelDelta().isNull()
-                and delta and not ev.angleDelta().x()):
+        notch = self.doc is not None and self._is_wheel_notch(ev)
+        if self.smooth_scroll and notch:
             self._smooth_wheel(delta)                  # (a touchpad already scrolls smoothly by itself)
             ev.accept()
             return
-        if (self.doc is not None and ev.pixelDelta().isNull() and delta and not ev.angleDelta().x()):
+        if notch:
             sb = self.verticalScrollBar()          # plain wheel: Qt's own distance (48 px x lines), 15% shorter
             sb.setValue(sb.value() - int(round(delta / 120.0 * self._wheel_px())))
             ev.accept()
             return
         super().wheelEvent(ev)
+
+    @staticmethod
+    def _is_wheel_notch(ev):
+        """True for a turn of a mouse wheel, False for a touchpad (which scrolls smoothly by itself).
+
+        On X11, Qt 6 may give an ordinary mouse wheel a pixelDelta too, so an empty pixelDelta is not
+        enough: such a wheel is known by its whole notches (angleDelta is a multiple of 120)."""
+        a = ev.angleDelta()
+        if a.x() or not a.y():
+            return False
+        if ev.pixelDelta().isNull():
+            return True
+        if ev.phase() != Qt.ScrollPhase.NoScrollPhase:      # a touchpad gesture
+            return False
+        dev = getattr(ev, "device", None)
+        if dev is not None and getattr(dev(), "type", None) is not None:
+            if "TouchPad" in str(getattr(dev().type(), "name", dev().type())):
+                return False
+        return a.y() % 120 == 0
 
     def _arrow_scroll(self, sign):
         step = self.sm["sm_arrow_lines"] / 10.0 * self._line_px()
@@ -3451,6 +3470,7 @@ class ThumbView(QAbstractScrollArea):
         self.tops = [0]                  # y of every cell (+ the total height at the end)
         self.pix = OrderedDict()
         self.render_fn = None
+        self.invert = False              # "Invert color": also for the cells not rendered yet
         _governor().register_extra(self)
         self._last_scroll = 0.0
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -3581,6 +3601,12 @@ class ThumbView(QAbstractScrollArea):
         while len(self.pix) > 60:
             self.pix.popitem(last=False)
 
+    def reload(self):
+        """Render every thumbnail again (the page colours changed)."""
+        self.pix.clear()
+        self.viewport().update()
+        self._sched()
+
     def invalidate(self, i):
         if i in self.pix:
             del self.pix[i]
@@ -3626,7 +3652,8 @@ class ThumbView(QAbstractScrollArea):
                     p.drawPixmap((vw - pm.width()) // 2, top + 4, pm)
             else:
                 box = QRect((vw - self.TW) // 2, top + 4, self.TW, th)
-                p.fillRect(box, QColor(60, 60, 64) if base.lightness() < 100 else QColor(245, 245, 245))
+                p.fillRect(box, QColor(10, 10, 10) if self.invert else
+                           QColor(60, 60, 64) if base.lightness() < 100 else QColor(245, 245, 245))
                 p.setPen(QColor(150, 150, 150))
                 p.drawRect(box.adjusted(0, 0, -1, -1))
             p.setPen(pal.color(QPalette.ColorRole.Text))
@@ -3698,6 +3725,7 @@ class Sidebar(QObject):
         self.view = v
         self.tree.clear()
         self.thumbs.set_count(0, None)
+        self.thumbs.invert = bool(v is not None and v.invert)
         self.has_toc = False
         if v is None or v.doc is None:
             self.marks.clear()
@@ -3747,12 +3775,21 @@ class Sidebar(QObject):
         pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False)
         del page
         img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+        if v.invert:
+            img.invertPixels()
         pm = QPixmap.fromImage(img)
         pp = QPainter(pm)
         pp.setPen(QColor(150, 150, 150))
         pp.drawRect(0, 0, pm.width() - 1, pm.height() - 1)
         pp.end()
         return pm
+
+    def invert_changed(self):
+        """"Invert color" was ticked or unticked: redo page and bookmark thumbnails."""
+        self.thumbs.invert = bool(self.view is not None and self.view.invert)
+        self.thumbs.reload()
+        self._mark_icons = {}
+        self._refresh_marks()
 
     def refresh_thumb(self, i):
         v = self.view
@@ -3800,7 +3837,7 @@ class Sidebar(QObject):
             self.marks.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             self.marks.verticalScrollBar().setSingleStep(48)          # smooth wheel: ~150 px per notch
             ph = QPixmap(mtw, mth)
-            ph.fill(QColor(245, 245, 245))
+            ph.fill(QColor(10, 10, 10) if self.view.invert else QColor(245, 245, 245))
             pp = QPainter(ph)
             pp.setPen(QColor(150, 150, 150))
             pp.drawRect(0, 0, mtw - 1, mth - 1)
@@ -5062,10 +5099,29 @@ class MainWindow(QMainWindow):
         self.zoom_combo.lineEdit().returnPressed.connect(
             lambda: self._apply_zoom_text(self.zoom_combo.lineEdit().text()))
         tb.addWidget(self.zoom_combo)
+        # separators on both sides keep + / - one group of their own (themes such as Kvantum join
+        # neighbouring buttons into one shape)
+        tb.addSeparator()
         tb.addAction(self.a_zin)
         tb.addAction(self.a_zout)
+        tb.addSeparator()
         tb.addAction(self.a_rotl_btn)
         tb.addAction(self.a_rotr_btn)
+        self._even_nav_buttons()
+
+    def _even_nav_buttons(self):
+        """Give + and \u2212 exactly the size of the rotate buttons. The two signs differ in size, so the
+        buttons sat a little apart in height, and Kvantum then does not join them into one group."""
+        acts = (self.a_zin, self.a_zout, self.a_rotl_btn, self.a_rotr_btn)
+        btns = [self.toolbar.widgetForAction(a) for a in acts]
+        for b in btns:                       # forget the old size first (theme or font changed)
+            b.setMinimumSize(0, 0)
+            b.setMaximumSize(16777215, 16777215)
+            b.ensurePolished()
+        w = max(b.sizeHint().width() for b in btns)
+        h = max(b.sizeHint().height() for b in btns)
+        for b in btns:
+            b.setFixedSize(w, h)
 
     def _goto_page_box(self):
         v = self.view()
@@ -5761,6 +5817,8 @@ class MainWindow(QMainWindow):
             win.a_invert.setChecked(bool(on))
         for v in self._all_views():
             v.set_invert(bool(on))
+        for win in list(MainWindow.instances):
+            win.sidebar.invert_changed()
 
     def _set_smooth(self, on):
         self.recent.set_setting("smooth_scroll", bool(on))
@@ -5819,6 +5877,7 @@ class MainWindow(QMainWindow):
             w_.style().unpolish(w_)
             w_.style().polish(w_)
             w_.update()
+        self._even_nav_buttons()
 
     def new_tab(self):
         v = PdfView()

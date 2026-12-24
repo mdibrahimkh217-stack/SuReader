@@ -3,6 +3,15 @@
 All notable changes to SuReader. The newest version is on top; the same notes appear on the
 [Releases page](https://github.com/mdibrahimkh217-stack/SuReader/releases).
 
+## 2.6.2
+### Improved
+- **Invert color also inverts the thumbnails.** With Settings > Invert color ticked, the pictures in the Thumbnails panel and the bookmark thumbnails are now inverted like the pages, so there are no bright white pictures beside a dark page. Unticking it brings the normal colours back at once. The book covers on the Home page keep their normal colours.
+
+### Fixed
+- **Zoom buttons:** + and − could differ in size and look out of line, and some themes did not join them into one group. Both now have exactly the same size as the rotate buttons (↺ ↻).
+- **Toolbar with Kvantum themes:** the zoom buttons and the rotate buttons are two separate groups instead of being merged.
+- **Smooth scrolling with the mouse wheel** did nothing on some systems with Qt 6 on X11 (for example Xubuntu 26), because the wheel was taken for a touchpad.
+
 ## 2.6.0
 ### Docs
 - New `docs/TROUBLESHOOTING.md`: a tentative workaround for an occasional 25 s startup delay seen on Linux Mint 20 with the gtk2 Qt theme (not a SuReader bug, not built into the app).

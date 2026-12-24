@@ -1,7 +1,25 @@
-# SuReader
+<div align="center">
 
-A lightweight, fast PDF reader for Linux in the spirit of SumatraPDF — **native, no Wine**.
-Python + Qt (PyQt5/PyQt6) + PyMuPDF.
+# 📖 SuReader
+
+A lightweight, fast PDF reader for Linux in the spirit of SumatraPDF<br>— **native, no Wine**.
+
+![version](https://img.shields.io/badge/version-2.6.2-007ec6)
+![platform](https://img.shields.io/badge/platform-Linux-9f9f9f)
+![display](https://img.shields.io/badge/display-X11-97ca00)
+![GUI](https://img.shields.io/badge/GUI-PyQt5%20%2F%20PyQt6-007ec6)
+
+</div>
+
+---
+
+## 📸 Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/reading.png" width="32%" alt="Reading with the Thumbnails panel">
+  <img src="docs/screenshots/invert.png" width="32%" alt="Dark mode with inverted page colours and thumbnails">
+  <img src="docs/screenshots/home.png" width="32%" alt="Home page with recent books">
+</p>
 
 ## Features
 - **Right mouse button held + wheel → zoom at the pointer** (stays exactly under the cursor)
