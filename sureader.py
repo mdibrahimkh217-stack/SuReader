@@ -33,6 +33,8 @@ Run:           python3 sureader.py [a.pdf b.pdf ...]
 """
 import sys
 import os
+import shutil
+import tempfile
 import platform
 import re
 import gc
@@ -56,7 +58,7 @@ except ImportError:                      # older PyMuPDF
 try:
     from PyQt6.QtCore import (Qt, QTimer, QRectF, QPointF, QSize, QPoint, QRect, QObject, QUrl,
                               pyqtSignal, QEvent)
-    from PyQt6.QtGui import (QImage, QPainter, QColor, QAction, QActionGroup,
+    from PyQt6.QtGui import (QImage, QPainter, QColor, QCursor, QAction, QActionGroup,
                              QKeySequence, QPen, QPixmap, QIcon, QDesktopServices, QPalette, QFont,
                              QFontMetrics, QIntValidator, QTextDocument, QTextCursor, QTextCharFormat,
                              QTextFormat, QTextBlockFormat, QFontMetricsF)
@@ -70,7 +72,7 @@ try:
 except ImportError:                      # Qt5 (older distros, e.g. glibc < 2.33)
     from PyQt5.QtCore import (Qt, QTimer, QRectF, QPointF, QSize, QPoint, QRect, QObject, QUrl,
                               pyqtSignal, QEvent)
-    from PyQt5.QtGui import (QImage, QPainter, QColor, QKeySequence, QPen,
+    from PyQt5.QtGui import (QImage, QPainter, QColor, QCursor, QKeySequence, QPen,
                              QPixmap, QIcon, QDesktopServices, QPalette, QFont,
                              QFontMetrics, QIntValidator, QTextDocument, QTextCursor, QTextCharFormat,
                              QTextFormat, QTextBlockFormat, QFontMetricsF)
@@ -115,7 +117,7 @@ def run_exec(obj, *a):
 
 
 APP_NAME = "SuReader"
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.7.0"
 APP_URL = "https://github.com/mdibrahimkh217-stack/SuReader"
 BASE = 96.0 / 72.0          # 100% zoom == 96 dpi, like SumatraPDF
 MIN_Z, MAX_Z = 0.05 * BASE, 64 * BASE
@@ -864,6 +866,7 @@ class PdfView(QAbstractScrollArea):
                                      % (chk.page_count, self.page_count))
             finally:
                 chk.close()
+            _release_handles(path)
             os.replace(tmp, path)
         except Exception:
             try:
@@ -3395,6 +3398,52 @@ class PdfView(QAbstractScrollArea):
             super().keyPressEvent(ev)
 
 
+def _on_fuse(path):
+    """True if `path` is on a FUSE filesystem (NTFS / exFAT drives mounted by ntfs-3g and friends)."""
+    best, kind = "", ""
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.split()
+                m = p[1].replace("\\040", " ")
+                if (path == m or path.startswith(m.rstrip("/") + "/")) and len(m) >= len(best):
+                    best, kind = m, p[2]
+    except OSError:
+        return False
+    return kind.startswith("fuse")
+
+
+def _release_handles(path):
+    """Before `path` is replaced: move every open handle on it to a private, nameless local copy.
+    FUSE cannot delete a file that is still open; it renames it to .fuse_hiddenXXXX on the drive,
+    where it stays for good after a crash or unplug. The open document reads the same bytes."""
+    path = os.path.realpath(path)
+    if not os.path.isfile(path) or not _on_fuse(path):
+        return
+    try:
+        st, fds = os.stat(path), []
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                if os.path.samestat(os.fstat(int(name)), st):
+                    fds.append(int(name))
+            except OSError:
+                pass
+        if not fds:
+            return
+        cache = os.path.join(os.path.expanduser("~"), ".cache", "sureader")
+        os.makedirs(cache, exist_ok=True)
+        with tempfile.TemporaryFile(dir=cache) as copy:     # no name: freed by itself, even on a crash
+            with open(path, "rb") as src:
+                shutil.copyfileobj(src, copy, 1 << 20)
+            copy.flush()
+            for fd in fds:
+                pos = os.lseek(fd, 0, os.SEEK_CUR)
+                os.dup2(copy.fileno(), fd, inheritable=False)
+                os.lseek(fd, pos, os.SEEK_SET)
+    except OSError:
+        pass                                  # saving still works; only the hidden file may appear
+
+
 class BookmarkStore:
     """Per-file user bookmarks, kept in ~/.config/sumatra-linux/bookmarks.json"""
 
@@ -4023,7 +4072,7 @@ class RecentStore:
         self._save()
 
     SETTING_DEFAULTS = {"dark": False, "smooth_scroll": True,
-                        "mark_thumbs": True, "invert": False, "hl_mode": "auto", "open_mode": "tabs",
+                        "mark_thumbs": True, "invert": False, "hl_mode": "auto", "open_mode": "tabs", "tab_view": "list",
                         "color_highlight": 0, "color_underline": 0,
                         "color_strike": 0, "color_pen": 0, "palette": None,
                         "tb_text": [0, 0, 0, 100], "tb_fs": 14.0, "session_mode": "new",
@@ -4535,7 +4584,73 @@ def native_search(page, text):
     return [q.rect for q in tp.search(text)]
 
 
-class _TabRow(QWidget):
+class _Draggable:
+    """Press and release = open the tab; press, hold and move = drag it (reorder / new window)."""
+    _press = None
+    _dragging = False
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._press, self._dragging = QCursor.pos(), False
+
+    def mouseMoveEvent(self, ev):
+        if self._press is None:
+            return
+        if not self._dragging:
+            if (QCursor.pos() - self._press).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._dragging = True
+            self._popup.drag_start(self)
+        self._popup.drag_move()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() != Qt.MouseButton.LeftButton or self._press is None:
+            return
+        self._press = None
+        if self._dragging:
+            self._dragging = False
+            self._popup.drag_end(self._index)
+        elif self.rect().contains(ev_pos(ev)):
+            self._popup.pick(self._index)
+
+
+class _TabCard(_Draggable, QWidget):
+    """One thumbnail of the Tabs list: the page that tab is showing now, with its number and name."""
+
+    def __init__(self, popup, index, text, tip, pm, width, height, current):
+        super().__init__()
+        self.setObjectName("tabrow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setProperty("cur", bool(current))
+        self.setToolTip(tip)
+        self._popup, self._index = popup, index
+        self.setFixedSize(width, height)
+        pic = QLabel(self)
+        pic.setGeometry(6, 6, width - 12, height - 34)
+        pic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if pm is None:
+            pic.setText("No page")
+        else:
+            pic.setPixmap(pm)
+        lbl = QLabel(self)
+        lbl.setGeometry(6, height - 26, width - 12, 20)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
+        lbl.setText(lbl.fontMetrics().elidedText("%d  %s" % (index + 1, text), Qt.TextElideMode.ElideMiddle,
+                                                 width - 16))
+        for w in (pic, lbl):
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        x = QToolButton(self)
+        x.setObjectName("tabx")
+        x.setText("\u2715")
+        x.setGeometry(width - 26, 4, 22, 22)
+        x.setCursor(Qt.CursorShape.ArrowCursor)
+        x.setToolTip("Close this tab")
+        x.clicked.connect(lambda checked=False: popup.close_index(index))
+
+
+class _TabRow(_Draggable, QWidget):
     """One line of the Tabs list: a close button on the left, then the tab's number and name."""
 
     def __init__(self, popup, index, text, tip, width, current):
@@ -4584,12 +4699,6 @@ class _TabRow(QWidget):
     def leaveEvent(self, ev):
         self._hot(False)
         super().leaveEvent(ev)
-
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self._popup.pick(self._index)
-        else:
-            super().mousePressEvent(ev)
 
 
 class TabsPopup(QFrame):
@@ -4659,7 +4768,9 @@ class TabsPopup(QFrame):
             return QApplication.primaryScreen().availableGeometry()
 
     def open_at(self, button):
-        n = self.win.tabs.count()
+        self.thumbs = self.win.recent.setting("tab_view") == "thumbs"
+        self.PER_COL = 3 if self.thumbs else 20
+        self.PER_PAGE = self.COLS * self.PER_COL
         self.page = max(0, self.win.tabs.currentIndex()) // self.PER_PAGE
         self._button = button
         self._rebuild()
@@ -4692,19 +4803,111 @@ class TabsPopup(QFrame):
         end = min(n, start + self.PER_PAGE)
         cur = tabs.currentIndex()
         cols = max(1, min(self.COLS, -(-(end - start) // self.PER_COL)))
+        if self.thumbs:
+            cols = self.COLS
+            cellh = max(150, min(300, (geo.height() - 110) // 3))
+            colw = max(180, min(cellh * 4 // 5, (geo.width() - 60) // 3))
+        elif cols == 1:
+            colw = max(colw, 520)                       # one column fills the whole list
         for k, i in enumerate(range(start, end)):
             col, row = divmod(k, self.PER_COL)
+            if self.thumbs:
+                row, col = divmod(k, self.COLS)
             w = tabs.widget(i)
             tip = (getattr(w, "path", None) or "") if w is not None else ""
-            self.grid.addWidget(_TabRow(self, i, tabs.tabText(i), tip, colw, i == cur), row, col)
+            if self.thumbs:
+                cell = _TabCard(self, i, tabs.tabText(i), tip, self._snapshot(w, colw - 12, cellh - 34),
+                                colw, cellh, i == cur)
+            else:
+                cell = _TabRow(self, i, tabs.tabText(i), tip, colw, i == cur)
+            self.grid.addWidget(cell, row, col)
         for c in range(self.COLS):
             self.grid.setColumnMinimumWidth(c, colw if c < cols else 0)
-        self.host.setMinimumWidth(max(colw * cols, 520))
+        self.host.setFixedWidth(colw * cols)
+        self.host.setMinimumHeight(cellh * 3 if self.thumbs else 0)
         self.prev_btn.setEnabled(self.page > 0)
         self.next_btn.setEnabled(self.page < pages - 1)
         self.page_lbl.setText("page %d/%d" % (self.page + 1, pages))
 
+    def _snapshot(self, v, w, h):
+        """The page tab `v` is showing right now, fitted into w x h (None for an empty tab)."""
+        try:
+            if v is None or v.doc is None:
+                return None
+            page = v.doc[v.current_page()]
+            r = page.rect
+            dpr = self.devicePixelRatioF()
+            z = min(w / max(r.width, 1), h / max(r.height, 1)) * dpr
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False)
+            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+            if v.invert:
+                img.invertPixels()
+            img.setDevicePixelRatio(dpr)
+            return QPixmap.fromImage(img)
+        except Exception:
+            return None
+
+    # ---- drag and drop
+    _ghost = _mark = None
+
+    def drag_start(self, item):
+        self._ghost = QLabel(None, Qt.WindowType.ToolTip)
+        self._ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._ghost.setPixmap(item.grab())
+        self._ghost.show()
+        self._mark = QFrame(self)
+        self._mark.setStyleSheet("background: palette(highlight);")
+
+    def _target(self):
+        """(cell under the mouse, True if the drop goes after it) - (None, False) if not on a cell."""
+        pos = self.host.mapFromGlobal(QCursor.pos())
+        for k in range(self.grid.count()):
+            c = self.grid.itemAt(k).widget()
+            if c.geometry().contains(pos):
+                g = c.geometry()
+                after = pos.x() > g.center().x() if self.thumbs else pos.y() > g.center().y()
+                return c, after
+        return None, False
+
+    def drag_move(self):
+        if self._ghost is None:
+            return
+        self._ghost.move(QCursor.pos() + QPoint(12, 12))
+        c, after = self._target()
+        if c is None:
+            self._mark.hide()
+            return
+        g = c.geometry().translated(self.host.pos())
+        if self.thumbs:
+            self._mark.setGeometry(g.right() - 3 if after else g.left(), g.top(), 4, g.height())
+        else:
+            self._mark.setGeometry(g.left(), g.bottom() - 1 if after else g.top() - 1, g.width(), 3)
+        self._mark.show()
+        self._mark.raise_()
+
+    def drag_end(self, src):
+        c, after = self._target()
+        outside = not self.rect().contains(self.mapFromGlobal(QCursor.pos()))
+        where = QCursor.pos()
+        for w in (self._ghost, self._mark):
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self._ghost = self._mark = None
+        if c is not None:
+            dst = c._index + (1 if after else 0)
+            if dst > src:
+                dst -= 1
+            if dst != src:
+                self.win.tabs.tabBar().moveTab(src, dst)      # the main tab bar follows
+                QTimer.singleShot(0, self._refresh)
+        elif outside:
+            self.hide()
+            QTimer.singleShot(0, lambda: self.win.detach_tab(src, where))
+
     def turn(self, d):
+        if self._ghost is not None:
+            return                                  # not while a tab is being dragged
         pages = max(1, -(-self.win.tabs.count() // self.PER_PAGE))
         new = max(0, min(pages - 1, self.page + d))
         if new != self.page:
@@ -5010,6 +5213,15 @@ class MainWindow(QMainWindow):
         sub = m.addMenu("Session")
         for a in self.session_actions.values():
             sub.addAction(a)
+        sub = m.addMenu("Tab view")
+        group = QActionGroup(self)
+        self.tabview_actions = {}
+        for key, label in (("list", "List view"), ("thumbs", "Dynamic thumbnail view")):
+            a = self._act(label, None, lambda checked=False, k=key: self.recent.set_setting("tab_view", k), True)
+            group.addAction(a)
+            sub.addAction(a)
+            self.tabview_actions[key] = a
+        self.tabview_actions[self.recent.setting("tab_view")].setChecked(True)
         m.addAction(self.a_colors)
         m.addSeparator()
         m.addAction(self.a_zoomspeed)
@@ -5689,6 +5901,7 @@ class MainWindow(QMainWindow):
         self.open_actions[R.setting("open_mode")].setChecked(True)
         self.home_actions[R.setting("home_sort")].setChecked(True)
         self.session_actions[R.setting("session_mode")].setChecked(True)
+        self.tabview_actions[self.recent.setting("tab_view")].setChecked(True)
         self._sync_color_checks()
 
     def _apply_tab_chrome(self):
@@ -5885,20 +6098,47 @@ class MainWindow(QMainWindow):
         self._push_settings(v)
         v.zoom_pct = self.recent.zoom_step
         v.set_tool(self.tool)
+        home = HomePage(self.recent, v.viewport())
+        v.attach_home(home)
+        home.set_dark(self.recent.setting("dark"))
+        self._wire(v)
+        idx = self.tabs.addTab(v, "New tab")
+        self.tabs.setCurrentIndex(idx)
+        return v
+
+    def _wire(self, v):
+        """Connect a tab's view to this window."""
+        v.menu_factory = self._context_menu
+        home = v.home
         v.changed.connect(lambda v=v: self._view_changed(v))
         v.modified_changed.connect(lambda v=v: self._view_changed(v))
         v.undo_changed.connect(lambda v=v: self._update_undo(v))
         v.loaded.connect(lambda v=v: self._on_loaded(v))
         v.search_changed.connect(lambda v=v: self._update_find_label(v))
         v.content_changed.connect(lambda i, v=v: self._on_content(v, i))
-        home = HomePage(self.recent, v.viewport())
         home.open_path.connect(lambda p: self.open_file(p))
         home.open_dialog.connect(lambda: self.open_dialog())
-        v.attach_home(home)
-        home.set_dark(self.recent.setting("dark"))
-        idx = self.tabs.addTab(v, "New tab")
-        self.tabs.setCurrentIndex(idx)
-        return v
+
+    def detach_tab(self, idx, where):
+        """Move a tab into a window of its own. The view itself moves, so unsaved work stays."""
+        v = self.tabs.widget(idx)
+        if v is None or v.doc is None or self.tabs.count() < 2:
+            return
+        for sig in (v.changed, v.modified_changed, v.undo_changed, v.loaded, v.search_changed,
+                    v.content_changed, v.home.open_path, v.home.open_dialog):
+            sig.disconnect()
+        if self.sidebar.view is v:
+            self.sidebar.set_view(None)
+        self.tabs.removeTab(idx)
+        new = self._new_window()
+        blank = new.tabs.widget(0)
+        new._wire(v)
+        new.tabs.addTab(v, "New tab")
+        new.tabs.removeTab(0)
+        blank.deleteLater()
+        v.show()
+        new._tab_changed(0)
+        new.move(where - QPoint(120, 20))
 
     def _step_tab(self, d):
         n = self.tabs.count()

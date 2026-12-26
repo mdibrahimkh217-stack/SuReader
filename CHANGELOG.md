@@ -3,6 +3,15 @@
 All notable changes to SuReader. The newest version is on top; the same notes appear on the
 [Releases page](https://github.com/mdibrahimkh217-stack/SuReader/releases).
 
+## 2.7.0
+### Added
+- **Settings > Tab view**: List view, or Dynamic thumbnail view (3 x 3 live pages).
+- Drag a tab inside the Tabs list to reorder it; drop it outside the list to open it in a new window.
+
+### Fixed
+- Saving on NTFS / exFAT drives no longer leaves `.fuse_hidden` files behind.
+- The Tabs list no longer has an empty strip on the right with 20 tabs or fewer.
+
 ## 2.6.2
 ### Improved
 - **Invert color also inverts the thumbnails.** With Settings > Invert color ticked, the pictures in the Thumbnails panel and the bookmark thumbnails are now inverted like the pages, so there are no bright white pictures beside a dark page. Unticking it brings the normal colours back at once. The book covers on the Home page keep their normal colours.

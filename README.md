@@ -4,7 +4,7 @@
 
 A lightweight, fast PDF reader for Linux in the spirit of SumatraPDF<br>— **native, no Wine**.
 
-![version](https://img.shields.io/badge/version-2.6.2-007ec6)
+![version](https://img.shields.io/badge/version-2.7.0-007ec6)
 ![platform](https://img.shields.io/badge/platform-Linux-9f9f9f)
 ![display](https://img.shields.io/badge/display-X11-97ca00)
 ![GUI](https://img.shields.io/badge/GUI-PyQt5%20%2F%20PyQt6-007ec6)
@@ -95,6 +95,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Build locally with `packaging/build_deb.
 ## More details
 - **Text boxes:** a click with the Text box tool places the start point and you type right on the page; the box is exactly as big as its text (a long line makes a long box, each Enter one more line). Hovering or a single click never touches an existing box (hand and select tools work through it); a **double click** makes it editable and shows a thin frame with a **hanger** above it (drag to move) and **corner handles** (drag to make box and letters bigger or smaller together, never stretched). The bar above has the text colour and a trash can; click elsewhere or press Esc to keep the text. In Select mode the text of a box can be selected, copied and highlighted / underlined / struck out, and those marks move and scale with the box. They are plain, transparent, standard PDF text boxes with one colour and one size, so every PDF reader shows them. Bengali and other scripts are stored as a picture.
 - **CMYK colours:** Settings > Colors holds 7 colours for each of highlight, underline, strikeout and pen. Everything is CMYK, so annotations print with exactly the chosen inks.
+- **Tabs list:** drag a tab to reorder it, or drop it outside the list to open it in a new window. Settings > Tab view switches between a list and a live 3 x 3 thumbnail view.
 - **Session:** Settings > Session: start new, restore the previous session, or ask every time. Middle click closes a tab. Thumbnails grow and shrink with their panel.
 
 - **Opening files:** SuReader runs once: a PDF opened from the file manager is added as a tab to the running window (a file that is already open just shows its tab). Every file opens at the page where you closed it. Books that are not there (e.g. an unmounted drive) stay on the start page with a grey title and show a "File not found" message when clicked.
